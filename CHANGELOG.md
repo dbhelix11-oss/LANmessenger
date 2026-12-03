@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-03 — set-passphrase, admin key reset, Android 2.0.5 staged
+
+### Added
+- **`lanmsg-server set-passphrase [-config path] [-passphrase p]`**: replaces only the household passphrase verifier in an
+  existing config (certificate, database and admin key untouched). Restart the relay afterwards; every enrolled device is
+  then refused ("passphrase incorrect") until it is given the new passphrase. Tested on a throwaway config.
+
+### Operations (not in the code)
+- Lost admin passphrase: new admin key created, public half installed on the router relay, relay restarted; admin access
+  confirmed. Old key kept as `~/.lanmsg-keys/admin.key.forgotten`; router backup `etc/server.toml.bak3`.
+- Household passphrase changed on the router (hard cutover). Android phone re-registered keeping its history (same server,
+  mode and port keeps the identity). Manifest seq 9 staged by the user: GUI 0.1.5, remote CLI 0.1.5, Android 2.0.5.
+
+### TODO added
+- Connection-attempt alert console (refused attempts, especially bad passphrase via the onion path).
+- Android: messenger port belongs in the profile, not hardcoded.
+
 ## 2026-11-19 — Client kind/OS, admin session polish, CLI admin console, update-route hardening (not yet released)
 
 ### Added

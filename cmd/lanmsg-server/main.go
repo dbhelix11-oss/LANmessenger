@@ -48,6 +48,8 @@ func main() {
 		err = cmdFingerprint(os.Args[2:])
 	case "admin-key":
 		err = cmdAdminKey(os.Args[2:])
+	case "set-passphrase":
+		err = cmdSetPassphrase(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -73,6 +75,12 @@ func usage() {
 
   lanmsg-server fingerprint [-config path]
       Print the TLS certificate fingerprint clients must confirm.
+
+  lanmsg-server set-passphrase [-config path] [-passphrase p]
+      Replace the household passphrase in an existing config (only the verifier
+      changes: certificate, database and admin key are untouched). Restart the
+      relay afterwards. Every enrolled device must then be given the new
+      passphrase, or it is refused with "passphrase incorrect".
 
   lanmsg-server admin-key set  [-config path] <base64-public-key>
   lanmsg-server admin-key show [-config path]
@@ -124,6 +132,37 @@ TLS certificate fingerprint (SHA-256) — every client confirms this on first co
 
 Start the relay with:  lanmsg-server run -config %s
 `, *cfgPath, cfg.ListenAddr, cfg.RequireAdminApproval, fp, *cfgPath)
+	return nil
+}
+
+func cmdSetPassphrase(args []string) error {
+	fs := flag.NewFlagSet("set-passphrase", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath, "path to the config file")
+	passArg := fs.String("passphrase", "", "new household passphrase (omit to be prompted)")
+	_ = fs.Parse(args)
+
+	cfg, err := servercore.LoadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	passphrase := *passArg
+	if passphrase == "" {
+		if passphrase, err = promptPassphrase(); err != nil {
+			return err
+		}
+	}
+	if len(passphrase) < 6 {
+		return errors.New("passphrase must be at least 6 characters")
+	}
+	v, err := crypto.NewPassphraseVerifier(passphrase)
+	if err != nil {
+		return err
+	}
+	cfg.Passphrase = v
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	fmt.Println("household passphrase replaced; restart the relay for it to take effect")
 	return nil
 }
 

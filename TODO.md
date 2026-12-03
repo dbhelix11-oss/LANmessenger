@@ -33,6 +33,32 @@ Compare two real builds with tools already installed (no new tools without conse
 - If `require_admin_approval` is off in the router's config, a lookalike with a new key becomes active at once (only the
   alert fires). Check `/mnt/ssd/lanmsg/etc/server.toml` before relying on this.
 
+## Connection-attempt alert console (raised by the user 2026-12-03)
+Wanted: the admin is told about EVERY connection attempt that is refused, for any reason, especially a wrong
+household passphrase, and above all attempts that arrive through the onion (Tor hidden-service) address. Applies to the
+outside (tunnel/onion) path first, the LAN path as well.
+- Today the relay only logs it (`conn.go:291`, "bad passphrase") and sends the client an error; nothing is recorded in the
+  database or shown to the admin. Other refusals (client too old, revoked device, unknown device, rate limit, bad admin
+  signature) need the same treatment.
+- Record each refused attempt: time, path label (lan / tunnel), reason, TLS hello hash, claimed device ID and name if any,
+  and a running count per path. Surface it in the admin GUI as a console with a live alert (badge/notification) and a
+  history, plus `lanmsg-cli admin attempts`. Repeated failures from one entrance should escalate.
+- Limit to know about: through Tor/tunnel the relay sees only the tunnel's address, not the real source (the PROXY
+  protocol idea stays OUT, and nothing tries to unmask Tor). So an onion alert can say "N bad-passphrase attempts via the
+  tunnel in 10 minutes", not who. The per-entrance tunnel label (above) would at least separate entrances.
+- Needs a relay change (new table/migration), an admin frame to read it, and a GUI/CLI view; clients need no change.
+- Consider throttling/lockout after repeated bad passphrases (separate decision, not assumed).
+
+## Android: messenger port belongs in the profile, not hardcoded (raised by the user 2026-12-03)
+Today `8443` is baked into the AndroidSSH app (`MsgConfig.java` defaults `relayPort`/`directPort`, `MsgConfig.decode`
+fallbacks, and the initial value in `MessengerSetupDialog.java`), and the setup dialog shows a Port field every time.
+Wanted: ask for the messenger port ONCE, as an extra question when the SSH/tunnel profile is created (a profile
+attribute, stored with the profile), and then do not show it in the messenger setup again unless the person opens an
+advanced/edit view. No default number compiled into the app. Direct (home Wi-Fi) mode needs its own stored port, asked once.
+Careful: `MessengerService.beginSetup` treats a different port as a different server (fresh identity, history wiped), so
+moving the port into the profile must keep the saved value for existing installs (migrate from `relayPort`), or a
+passphrase re-setup like the one on 2026-12-03 would silently create a new device. Work happens in the AndroidSSH repo.
+
 ## Other open items
 - Sign and stage GUI 0.1.3 (`lanmsg-signrelease sign ... -out-dir dist/signed6`).
 - Stray untracked files: `New file`, `QUICKREF.md`, `capture_names.json`.

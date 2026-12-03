@@ -1271,3 +1271,22 @@ Decisions made in conversation:
   explicitly NOT built, and nothing tries to unmask Tor clients.
 - Fingerprints are advisory; the device key pair is the identity.
 - Next discussion topic (to-do, not built): delta updates; measure first.
+
+
+## 2026-12-03 — Plan (approved): lost admin passphrase, change household passphrase
+
+Situation: the admin key passphrase was forgotten (unrecoverable by design: the
+private key is sealed with an Argon2id-derived key), and the user wants to change
+the household passphrase.
+
+Approved steps:
+1. **Admin key reset (no new code).** Move the old `~/.lanmsg-keys/admin.key` aside
+   (`admin.key.forgotten`, kept in case the passphrase is remembered), run
+   `lanmsg-cli admin-keygen`, install the new public half on the router relay with
+   `lanmsg-server admin-key set`, restart the relay. Old key stops working.
+2. **New `lanmsg-server set-passphrase` command** (user approved a reusable tool).
+   Rewrites only the `[passphrase]` verifier in an existing `server.toml`
+   (today `setup` refuses to run when the file exists). First read the resume path
+   to learn whether already-enrolled devices survive a passphrase change (TODO.md
+   says resume proves only the household passphrase, so they may have to re-enroll).
+3. Router steps one command at a time, over the user-opened shared ssh socket.
