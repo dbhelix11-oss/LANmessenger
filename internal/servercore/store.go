@@ -119,6 +119,54 @@ CREATE TABLE revoked_attempts (
 CREATE INDEX revoked_attempts_device_idx ON revoked_attempts(device_id, id);
 `,
 	},
+	{
+		Name: "0005_refused_attempts",
+		SQL: `
+-- Every refused connection attempt (wrong passphrase, too-old client, unknown or denied
+-- device, rate limit, broken handshake). Revoked-device attempts have their own table.
+CREATE TABLE refused_attempts (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts            INTEGER NOT NULL,
+	reason        TEXT NOT NULL,
+	path          TEXT NOT NULL DEFAULT '',
+	remote_host   TEXT NOT NULL DEFAULT '',
+	tls_hash      TEXT NOT NULL DEFAULT '',
+	claimed_id    TEXT NOT NULL DEFAULT '',
+	claimed_name  TEXT NOT NULL DEFAULT '',
+	client_kind   TEXT NOT NULL DEFAULT '',
+	client_os     TEXT NOT NULL DEFAULT '',
+	client_ver    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX refused_attempts_ts_idx ON refused_attempts(ts);
+`,
+	},
+	{
+		Name: "0006_shred_orders",
+		SQL: `
+-- A queued order to destroy a device's local data the next time it connects (one per device).
+CREATE TABLE shred_orders (
+	device_id   TEXT PRIMARY KEY,
+	order_id    TEXT NOT NULL,
+	kind        TEXT NOT NULL,
+	auto        INTEGER NOT NULL DEFAULT 0,
+	queued_by   TEXT NOT NULL DEFAULT '',
+	queued_at   INTEGER NOT NULL,
+	device_name TEXT NOT NULL DEFAULT ''
+);
+`,
+	},
+	{
+		Name: "0007_strikes",
+		SQL: `
+-- Failed attempts in a row that named a device id (wrong passphrase, unknown, denied or revoked). A successful sign-in,
+-- or the admin restoring the device, starts the count again. The third warning sends an automatic shred.
+CREATE TABLE strikes (
+	device_id TEXT PRIMARY KEY,
+	n         INTEGER NOT NULL,
+	last_ts   INTEGER NOT NULL
+);
+`,
+	},
 }
 
 func openServerStore(path string) (*serverStore, error) {
@@ -216,6 +264,9 @@ func (s *serverStore) setDeviceState(id string, state proto.EnrollState) error {
 	var approvedAt any
 	if state == proto.StateActive {
 		approvedAt = time.Now().Unix()
+	}
+	if state != proto.StateRevoked && state != proto.StateDenied {
+		_, _ = s.db.Exec(`DELETE FROM strikes WHERE device_id = ?`, id) // restored or approved: a clean slate
 	}
 	res, err := s.db.Exec(`UPDATE devices SET state = ?, approved_at = ?, revoked_at = CASE WHEN ? = 'revoked' THEN unixepoch() ELSE NULL END WHERE device_id = ?`,
 		string(state), approvedAt, string(state), id)

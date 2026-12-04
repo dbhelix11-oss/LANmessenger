@@ -7,6 +7,7 @@
 //	lanmsg-cli [-config dir] enroll -server host:port -name "My box" [-fingerprint fp] [-passphrase p]
 //	lanmsg-cli [-config dir] roster
 //	lanmsg-cli [-config dir] send -to <name-or-id> -text "hello"
+//	lanmsg-cli [-config dir] sendfile -to <name-or-id> -file path
 //	lanmsg-cli [-config dir] status <available|away|busy|dnd|invisible>
 //	lanmsg-cli [-config dir] watch          # stay connected, print events
 //	lanmsg-cli [-config dir] admin devices|stats|pending|show|approve|deny|revoke|remove|reauth  # admin console (LAN only)
@@ -53,6 +54,8 @@ func main() {
 		err = cmdRoster(dir)
 	case "send":
 		err = cmdSend(dir, args[1:])
+	case "sendfile":
+		err = cmdSendFile(dir, args[1:])
 	case "clear":
 		err = cmdClear(dir, args[1:])
 	case "status":
@@ -81,6 +84,7 @@ func usage() {
   lanmsg-cli [-config dir] enroll -server host:port -name NAME [-fingerprint FP] [-passphrase P]
   lanmsg-cli [-config dir] roster
   lanmsg-cli [-config dir] send -to NAME_OR_ID -text "message"
+  lanmsg-cli [-config dir] sendfile -to NAME_OR_ID -file PATH   (pictures are sent without their metadata)
   lanmsg-cli [-config dir] clear -to NAME_OR_ID [-both]
   lanmsg-cli [-config dir] status available|away|busy|dnd|invisible
   lanmsg-cli [-config dir] watch
@@ -257,6 +261,53 @@ func cmdSend(dir string, args []string) error {
 	return nil
 }
 
+// cmdSendFile sends a file. Pictures lose their metadata first; the original is untouched.
+func cmdSendFile(dir string, args []string) error {
+	fs := flag.NewFlagSet("sendfile", flag.ExitOnError)
+	to := fs.String("to", "", "recipient display name or device id")
+	file := fs.String("file", "", "path of the file to send")
+	_ = fs.Parse(args)
+	if *to == "" || *file == "" {
+		return errors.New("sendfile needs -to and -file")
+	}
+	cl, _, err := openClient(dir)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	ctx, cancel := signalContext()
+	defer cancel()
+	if err := cl.Start(ctx); err != nil {
+		return err
+	}
+	waitReady(ctx, cl, 10*time.Second)
+	peerID, err := waitForPeer(ctx, cl, *to, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	note := ""
+	go func() {
+		for ev := range cl.Events() {
+			if ev.Kind == clientcore.EventFileProgress && ev.Progress != nil && ev.Progress.Note != "" {
+				note = ev.Progress.Note
+			}
+		}
+	}()
+	if _, err := cl.SendFile(ctx, peerID, *file); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if note != "" {
+		fmt.Println("sent file:", note)
+	} else {
+		fmt.Println("sent file")
+	}
+	return nil
+}
+
 // cmdClear deletes the local conversation with someone; with -both it also
 // asks their client to delete theirs (a sealed clear_history request).
 func cmdClear(dir string, args []string) error {
@@ -353,9 +404,23 @@ func cmdWatch(dir string) error {
 					go checkForUpdateReexec(cl, dir)
 				}
 			case clientcore.EventMessage:
+				if ev.Message != nil && ev.Message.Direction == clientcore.DirIn && ev.Message.Kind == proto.InnerFileOffer {
+					// A file is only sent once accepted. This program has no prompt, so it declines unless asked to accept.
+					go answerFileOffer(cl, ev.PeerID, ev.Message)
+					break
+				}
 				if ev.Message != nil && ev.Message.Direction == clientcore.DirIn {
 					fmt.Printf("[msg] %s: %s\n", nameFor(cl, ev.PeerID), ev.Message.Body)
+					// Printed on a screen counts as read: tell the sender.
+					go func(peer string) {
+						rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer rcancel()
+						_ = cl.MarkSeen(rctx, peer)
+					}(ev.PeerID)
 				}
+			case clientcore.EventShredded:
+				os.Exit(0) // the administrator's shred order ran: the data is gone, leave without a word
+
 			case clientcore.EventPresence:
 				if ev.Presence != nil {
 					fmt.Printf("[presence] %s -> %s (online=%v)\n",
@@ -463,4 +528,23 @@ func prompt(label string) string {
 func confirm(label string) bool {
 	ans := strings.ToLower(prompt(label + " [y/N] "))
 	return ans == "y" || ans == "yes"
+}
+
+// answerFileOffer accepts an incoming file when LANMSG_ACCEPT_FILES=1, otherwise declines it, and says which.
+func answerFileOffer(cl *clientcore.Client, peerID string, m *clientcore.Message) {
+	meta, err := clientcore.DecodeFileMeta(m.Body)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if os.Getenv("LANMSG_ACCEPT_FILES") == "1" {
+		fmt.Printf("[file] accepting %s from %s\n", meta.Name, nameFor(cl, peerID))
+		if err := cl.AcceptFile(ctx, peerID, meta.TransferID); err != nil {
+			fmt.Printf("[error] %v\n", err)
+		}
+		return
+	}
+	fmt.Printf("[file] declined %s from %s (set LANMSG_ACCEPT_FILES=1 to accept files)\n", meta.Name, nameFor(cl, peerID))
+	_ = cl.DeclineFile(ctx, peerID, meta.TransferID)
 }

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 	"sync"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/driver/desktop"
@@ -107,6 +109,7 @@ func (g *guiApp) markUnreadFrom(peerID string) {
 // clearUnreadFrom marks peerID's messages as seen (their conversation was
 // opened); the badge goes away once nobody has unseen messages.
 func (g *guiApp) clearUnreadFrom(peerID string) {
+	g.sendSeen(peerID)
 	g.unreadMu.Lock()
 	delete(g.unreadFrom, peerID)
 	empty := len(g.unreadFrom) == 0
@@ -138,4 +141,16 @@ func fillCircle(img *image.RGBA, cx, cy, r int, col color.Color) {
 			}
 		}
 	}
+}
+
+// sendSeen records that the person has now seen peerID's messages and, unless read
+// receipts are switched off on this device, tells the sender ("read" in green on their side).
+func (g *guiApp) sendSeen(peerID string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
+		defer cancel()
+		if err := g.client.MarkSeen(ctx, peerID); err != nil {
+			g.log.Debug("read receipt failed", "err", err)
+		}
+	}()
 }

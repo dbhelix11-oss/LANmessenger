@@ -110,3 +110,14 @@ func TestAdminActionMessageStable(t *testing.T) {
 		t.Fatalf("unexpected admin action message: %q", got)
 	}
 }
+
+func TestFactsMessageIncludesMachineOnlyWhenPresent(t *testing.T) {
+	f := ClientFacts{Version: "1", OS: "linux", Arch: "amd64"}
+	if got := string(f.FactsMessage("d")); got != "lanmsg-facts-v1|d|1|linux|amd64|||" {
+		t.Fatalf("without machine: %q", got)
+	}
+	f.Machine = "abc"
+	if got := string(f.FactsMessage("d")); got != "lanmsg-facts-v1|d|1|linux|amd64|||"+"|abc" {
+		t.Fatalf("with machine: %q", got)
+	}
+}

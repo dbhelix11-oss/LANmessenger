@@ -4,6 +4,7 @@ package main
 
 import (
 	"sync"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"github.com/godbus/dbus/v5"
@@ -55,7 +56,12 @@ func notifyServerSupportsClick(conn *dbus.Conn) bool {
 // server supports it, it persists until clicked (or otherwise dismissed)
 // rather than auto-expiring, and clicking it brings the window to front and
 // clears the tray's unread badge; otherwise it falls back to a fixed expiry.
-func (g *guiApp) sendNotification(n *fyne.Notification) {
+func (g *guiApp) sendNotification(n *fyne.Notification) { g.sendNotificationTTL(n, alertTTL) }
+
+// sendNotificationTTL is sendNotification with a fixed lifetime: a positive ttl makes
+// the notification disappear by itself after that long, even on servers where the
+// ordinary kind persists until clicked. ttl 0 keeps the normal behaviour.
+func (g *guiApp) sendNotificationTTL(n *fyne.Notification, ttl time.Duration) {
 	conn, err := dbus.SessionBus() // shared connection, do not close
 	if err != nil {
 		g.log.Warn("notification: no session bus, using Fyne fallback", "err", err)
@@ -69,6 +75,9 @@ func (g *guiApp) sendNotification(n *fyne.Notification) {
 		expire = 0 // never auto-expire; watchNotifyClicks dismisses it on click
 		actions = []string{"default", ""}
 		g.ensureNotifyClickWatcher(conn)
+	}
+	if ttl > 0 {
+		expire = int32(ttl / time.Millisecond)
 	}
 
 	obj := conn.Object("org.freedesktop.Notifications", "/org/freedesktop/Notifications")

@@ -12,6 +12,7 @@ import (
 
 	"lanmessenger/internal/clientcore"
 	"lanmessenger/internal/crypto"
+	"lanmessenger/internal/proto"
 )
 
 func startReady(t *testing.T, addr, fp, name string) *clientcore.Client {
@@ -147,7 +148,7 @@ drain:
 	for {
 		select {
 		case ev := <-dad.Events():
-			if ev.Kind == clientcore.EventAdminAlert {
+			if ev.Kind == clientcore.EventAdminAlert && ev.Alert.Kind != "pending_device" {
 				e := ev
 				alert = &e
 				break drain
@@ -170,7 +171,7 @@ drain2:
 	for {
 		select {
 		case ev := <-dad.Events():
-			if ev.Kind == clientcore.EventAdminAlert && ev.Alert.Match == "fingerprint" {
+			if ev.Kind == clientcore.EventAdminAlert && ev.Alert.Kind == "revoked_attempt" && ev.Alert.Match == "fingerprint" {
 				e := ev
 				fpAlert = &e
 				break drain2
@@ -294,4 +295,144 @@ func TestAdminRenameReachesEveryone(t *testing.T) {
 	}
 	waitFor(t, "sis sees Papa", 5*time.Second, func() bool { return nameOf(sis, dad.DeviceID()) == "Papa" })
 	waitFor(t, "dad adopts Papa", 5*time.Second, func() bool { return dad.DisplayName() == "Papa" })
+}
+
+func TestRefusedAttemptsRecordedAndAlerted(t *testing.T) {
+	addr, fp, cfg := startRelayCfg(t, false)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	cfg.AdminKeyPub = crypto.EncodeSignPub(pub)
+
+	dad := startReady(t, addr, fp, "Dad")
+	waitState(t, dad, clientcore.StateReady, 5*time.Second)
+	dad.SetAdminKey(priv)
+	ctx := context.Background()
+
+	// A stranger with the wrong household passphrase is refused.
+	bad := newClient(t, addr, fp)
+	if _, berr := bad.Enroll(ctx, "Stranger", "not the passphrase"); berr == nil {
+		t.Fatal("wrong passphrase was accepted")
+	}
+
+	var list proto.AdminAttemptList
+	waitFor(t, "refused attempt on record", 5*time.Second, func() bool {
+		l, err := dad.AdminAttempts(ctx, 0)
+		list = l
+		return err == nil && len(l.Attempts) >= 1
+	})
+	a := list.Attempts[0]
+	if a.Reason != "bad_passphrase" || a.Path != "lan" || a.TLSHash == "" {
+		t.Fatalf("attempt record wrong: %+v", a)
+	}
+	if list.Totals["lan/bad_passphrase"] < 1 {
+		t.Fatalf("totals = %v", list.Totals)
+	}
+	if !strings.Contains(clientcore.FormatAttempts(list), "wrong household passphrase") {
+		t.Fatal("formatted report lacks the plain-words reason")
+	}
+
+	// The admin device was told as it happened (first attempt from this source).
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-dad.Events():
+			if ev.Kind == clientcore.EventAdminAlert && ev.Alert.Kind == "refused_attempt" {
+				if ev.Alert.Match != "bad_passphrase" || ev.Alert.Count != 1 {
+					t.Fatalf("alert wrong: %+v", ev.Alert)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("no refused_attempt alert reached the admin")
+		}
+	}
+}
+
+func drainTyping(cl *clientcore.Client, d time.Duration) (typing bool) {
+	timer := time.After(d)
+	for {
+		select {
+		case ev := <-cl.Events():
+			if ev.Kind == clientcore.EventTyping && ev.Typing {
+				return true
+			}
+		case <-timer:
+			return false
+		}
+	}
+}
+
+func TestTypingAndReadReceipts(t *testing.T) {
+	addr, fp, cfg := startRelayCfg(t, false)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	cfg.AdminKeyPub = crypto.EncodeSignPub(pub)
+
+	dad := startReady(t, addr, fp, "Dad")
+	mom := startReady(t, addr, fp, "Mom")
+	waitState(t, dad, clientcore.StateReady, 5*time.Second)
+	waitState(t, mom, clientcore.StateReady, 5*time.Second)
+	dad.SetAdminKey(priv)
+	ctx := context.Background()
+	waitFor(t, "dad knows mom is online", 5*time.Second, func() bool {
+		r, _ := dad.Roster()
+		for _, e := range r {
+			if e.DeviceID == mom.DeviceID() && e.Online {
+				return true
+			}
+		}
+		return false
+	})
+
+	// A read receipt turns the sender's mark to "read".
+	m1, err := dad.SendText(ctx, mom.DeviceID(), "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainUntil(t, mom, clientcore.EventMessage, 5*time.Second)
+	waitFor(t, "delivered", 5*time.Second, func() bool {
+		h, _ := dad.History(mom.DeviceID(), 10)
+		return len(h) == 1 && h[0].State == clientcore.StateDelivered
+	})
+	if err := mom.MarkSeen(ctx, dad.DeviceID()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "read", 5*time.Second, func() bool {
+		h, _ := dad.History(mom.DeviceID(), 10)
+		return len(h) == 1 && h[0].MsgID == m1.MsgID && h[0].State == clientcore.StateRead
+	})
+
+	// With read receipts switched off on Mom's device, the message stays "delivered".
+	mom.SetSendReadReceipts(false)
+	if _, err := dad.SendText(ctx, mom.DeviceID(), "two"); err != nil {
+		t.Fatal(err)
+	}
+	drainUntil(t, mom, clientcore.EventMessage, 5*time.Second)
+	if err := mom.MarkSeen(ctx, dad.DeviceID()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	h, _ := dad.History(mom.DeviceID(), 10)
+	if len(h) != 2 || h[1].State != clientcore.StateDelivered {
+		t.Fatalf("receipt was sent although switched off: %+v", h)
+	}
+
+	// Typing shows on the other side.
+	dad.NotifyTyping(mom.DeviceID())
+	if !drainTyping(mom, 5*time.Second) {
+		t.Fatal("no typing indicator arrived")
+	}
+
+	// The admin turns typing off: both clients learn it, and nothing is sent or shown.
+	if err := dad.SetTypingIndicators(ctx, false); err != nil {
+		t.Fatalf("SetTypingIndicators: %v", err)
+	}
+	waitFor(t, "clients told typing is off", 5*time.Second, func() bool { return !mom.TypingAllowed() && !dad.TypingAllowed() })
+	time.Sleep(3200 * time.Millisecond) // past the send throttle
+	dad.NotifyTyping(mom.DeviceID())
+	if drainTyping(mom, 1500*time.Millisecond) {
+		t.Fatal("typing was shown although the admin turned it off")
+	}
+	ov, err := dad.AdminOverview(ctx)
+	if err != nil || ov.TypingIndicators {
+		t.Fatalf("overview typing = %v err=%v, want off", ov.TypingIndicators, err)
+	}
 }

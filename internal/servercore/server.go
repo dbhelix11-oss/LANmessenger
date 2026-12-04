@@ -32,8 +32,9 @@ type Server struct {
 	// connLimiter bounds new-connection attempts per remote address;
 	// frameLimiter bounds inbound frames per device ID, once authenticated.
 	// Both are in-memory only and reset on restart.
-	connLimiter  *ratelimit.Limiter
-	frameLimiter *ratelimit.Limiter
+	connLimiter     *ratelimit.Limiter
+	attemptThrottle attemptThrottle
+	frameLimiter    *ratelimit.Limiter
 	// updateLimiter bounds requests to /updates/* per source (60 per minute).
 	updateLimiter *ratelimit.Limiter
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -43,6 +44,8 @@ type conn struct {
 	clientKind    string
 	clientOS      string
 	clientArch    string
+	claimedID     string // device ID the client said it had, before any proof
+	claimedName   string
 	connRecID     int64
 	rtt           rttStats
 
@@ -71,6 +74,7 @@ func (c *conn) setStatus(s proto.Status, msg string) {
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if !s.connLimiter.Allow(hostOnly(r.RemoteAddr)) {
 		s.log.Debug("connection attempt rate-limited", "remote", r.RemoteAddr)
+		s.rateLimitedRefusal(r)
 		http.Error(w, "too many connection attempts", http.StatusTooManyRequests)
 		return
 	}
@@ -101,6 +105,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	hcancel()
 	if err != nil {
 		s.log.Debug("handshake failed", "remote", r.RemoteAddr, "err", err)
+		if reason, ok := refusalReason(err); ok {
+			s.recordRefusal(refusalFromConn(c, reason))
+		}
 		_ = ws.Close(websocket.StatusPolicyViolation, truncateReason(err.Error()))
 		return
 	}
@@ -242,7 +249,7 @@ func (s *Server) handshake(ctx context.Context, c *conn) error {
 		return err
 	}
 	if env.Type != proto.TypeHello {
-		return errors.New("expected hello")
+		return fmt.Errorf("%w: expected hello", errBadHandshake)
 	}
 	var hello proto.Hello
 	if err := env.Unmarshal(&hello); err != nil {
@@ -252,10 +259,11 @@ func (s *Server) handshake(ctx context.Context, c *conn) error {
 	c.clientKind = clip(hello.ClientKind, 24)
 	c.clientOS = clip(hello.ClientOS, 24)
 	c.clientArch = clip(hello.ClientArch, 24)
+	c.claimedID = clip(hello.DeviceID, 64)
 	if s.cfg.MinClientVersion != "" && hello.ClientVersion != "" &&
 		version.Compare(hello.ClientVersion, s.cfg.MinClientVersion) < 0 {
 		c.sendError("", proto.ErrClientTooOld, "this client build is too old; update to continue")
-		return errors.New("client too old")
+		return errClientTooOld
 	}
 
 	// 2. auth_challenge
@@ -277,7 +285,7 @@ func (s *Server) handshake(ctx context.Context, c *conn) error {
 		return err
 	}
 	if env.Type != proto.TypeAuthResponse {
-		return errors.New("expected auth_response")
+		return fmt.Errorf("%w: expected auth_response", errBadHandshake)
 	}
 	var ar proto.AuthResponse
 	if err := env.Unmarshal(&ar); err != nil {
@@ -288,8 +296,9 @@ func (s *Server) handshake(ctx context.Context, c *conn) error {
 		return err
 	}
 	if !ok {
+		s.strike(c, c.claimedID, reasonBadPassphrase)
 		c.sendError("", proto.ErrAuthFailed, "passphrase incorrect")
-		return errors.New("bad passphrase")
+		return errBadPassphrase
 	}
 
 	// 4. existing device vs new enrollment

@@ -29,6 +29,15 @@ type Config struct {
 	// authenticate but cannot send, receive, or see the directory until then.
 	RequireAdminApproval bool `toml:"require_admin_approval"`
 
+	// AttemptWarnStep is the spacing of the failed-attempt warnings for one device id: the admin is warned at
+	// 1x, 2x and 3x this many failed attempts in a row, and the third warning also sends an automatic full
+	// shred. 0 means the default, 5 (so warnings at 5, 10 and 15). Tests lower it.
+	AttemptWarnStep int `toml:"attempt_warn_step,omitempty"`
+
+	// DisableTyping, when true, tells clients not to send or show typing indicators
+	// (advisory: typing is sealed end to end, so the relay cannot filter it).
+	DisableTyping bool `toml:"disable_typing"`
+
 	// AdminDevices lists the device IDs allowed to approve/deny pending devices.
 	// The first device to enroll on a fresh server is added here automatically.
 	AdminDevices []string `toml:"admin_devices"`

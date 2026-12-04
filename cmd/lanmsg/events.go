@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/dialog"
@@ -48,6 +49,11 @@ func (g *guiApp) handleEvent(ev clientcore.Event) {
 			g.convo.markState(ev.MsgID, ev.MsgState)
 		}
 
+	case clientcore.EventTyping:
+		if g.convo != nil && ev.PeerID == g.convo.peerID {
+			g.convo.setTyping(ev.Typing)
+		}
+
 	case clientcore.EventHistoryCleared:
 		g.reloadConversation(ev.PeerID)
 		g.refreshRoster()
@@ -58,9 +64,15 @@ func (g *guiApp) handleEvent(ev clientcore.Event) {
 	case clientcore.EventFileProgress:
 		if g.convo != nil && ev.Progress != nil && ev.PeerID == g.convo.peerID {
 			g.convo.showProgress(ev.Progress)
+			if ev.Progress.Complete || ev.Progress.Note == "paused" || ev.Progress.Note == "resumed" || ev.Progress.Note == "declined" || ev.Progress.Note == "started" {
+				// the row's words and buttons depend on the status: redraw it
+				if h, err := g.client.History(ev.PeerID, 500); err == nil {
+					g.convo.setPeer(g.convo.peer, h)
+				}
+			}
 		}
 		if ev.Progress != nil && ev.Progress.Complete && ev.Progress.Direction == clientcore.DirIn {
-			g.notify("File received", fmt.Sprintf("%s saved to %s", ev.Progress.Name, ev.Progress.Path))
+			g.notify("File received", fmt.Sprintf("%s from %s is complete and checked (SHA-256). Saved to %s", ev.Progress.Name, g.peerName(ev.PeerID), ev.Progress.Path))
 		}
 
 	case clientcore.EventPendingChanged:
@@ -74,6 +86,10 @@ func (g *guiApp) handleEvent(ev clientcore.Event) {
 
 	case clientcore.EventAdminAlert:
 		g.onAdminAlert(ev.Alert)
+
+	case clientcore.EventShredded:
+		// The administrator's shred order ran: the data is gone. Leave at once, with no message.
+		os.Exit(0)
 
 	case clientcore.EventError:
 		if ev.Err != nil {
@@ -139,6 +155,8 @@ func (g *guiApp) onMessage(ev clientcore.Event) {
 		// window never counts as "open").
 		if !g.focused.Load() || g.trayHidden.Load() || g.convo == nil || ev.PeerID != g.convo.peerID {
 			g.markUnreadFrom(ev.PeerID)
+		} else {
+			g.sendSeen(ev.PeerID)
 		}
 		name := g.peerName(ev.PeerID)
 		if g.shouldNotify(ev.PeerID) {

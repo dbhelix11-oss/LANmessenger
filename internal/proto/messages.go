@@ -58,6 +58,13 @@ const (
 	TypeProfileUpdate    Type = "profile_update"     // server -> client: the admin changed YOUR display name
 	TypeAdminRevoke      Type = "admin_revoke"       // client -> server
 	TypeAdminSetApproval Type = "admin_set_approval" // client -> server
+	TypeAdminSetTyping   Type = "admin_set_typing"   // client -> server
+	TypeSettingsUpdate   Type = "settings_update"    // server -> client: a relay setting changed while connected
+	TypeAdminShred       Type = "admin_shred"        // client -> server: queue (or cancel) a shred of one device's data
+	TypeShred            Type = "shred"              // server -> client: destroy your local data now
+	TypeShredDone        Type = "shred_done"         // client -> server: the data is destroyed
+	TypeAdminAttempts    Type = "admin_attempts"     // client -> server: list refused connection attempts
+	TypeAdminAttemptList Type = "admin_attempt_list" // server -> client
 	TypeAdminOK          Type = "admin_ok"           // server -> client
 	TypeAdminAlert       Type = "admin_alert"        // server -> admin device (LAN): something needs the admin's attention
 
@@ -204,6 +211,22 @@ type Ready struct {
 	// DisplayName is the name the relay holds for this device. A client that sees a
 	// different one than its own adopts it (an admin may have renamed it).
 	DisplayName string `json:"display_name,omitempty"`
+	// NoTyping is true when the admin has turned typing indicators off. Typing travels
+	// inside sealed messages the relay cannot read, so this is advisory: honest clients
+	// neither send nor show them.
+	NoTyping bool `json:"no_typing,omitempty"`
+}
+
+// SettingsUpdate tells a connected client that a relay setting changed.
+type SettingsUpdate struct {
+	NoTyping bool `json:"no_typing"`
+}
+
+// AdminSetTyping turns typing indicators on (Value true) or off. The signature binds
+// the value (target "on" or "off").
+type AdminSetTyping struct {
+	Value bool       `json:"value"`
+	Auth  *AdminAuth `json:"auth,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -313,8 +336,12 @@ const (
 	InnerText      InnerKind = "text"
 	InnerFileOffer InnerKind = "file_offer"
 	InnerFileChunk InnerKind = "file_chunk"
-	InnerReceipt   InnerKind = "receipt"
-	InnerTyping    InnerKind = "typing"
+	// InnerFileReply is the recipient's answer to a file offer: accepted (send the chunks) or declined.
+	InnerFileReply InnerKind = "file_reply"
+	// InnerFileResume restarts a stalled transfer (see FileResumeBody).
+	InnerFileResume InnerKind = "file_resume"
+	InnerReceipt    InnerKind = "receipt"
+	InnerTyping     InnerKind = "typing"
 	// InnerClearHistory asks the peer to delete its copy of this conversation
 	// ("delete for both"). Sealed like any message; the relay cannot tell it
 	// from text.
@@ -363,6 +390,22 @@ type FileOfferBody struct {
 	SHA256     string `json:"sha256"`     // hex, of the whole plaintext file
 	ChunkSize  int    `json:"chunk_size"` // plaintext bytes per chunk
 	Chunks     int    `json:"chunks"`
+	// NeedsAccept says the chunks follow only after the recipient replies "accepted" (file_reply).
+	NeedsAccept bool `json:"needs_accept,omitempty"`
+}
+
+// FileResumeBody is the payload for [InnerFileResume]. From the receiver, NextIndex is the first chunk it
+// still needs (== the chunk count when it has everything). From the sender, NextIndex -1 means "I am back:
+// tell me where you are", and the receiver answers with its own file_resume.
+type FileResumeBody struct {
+	TransferID string `json:"transfer_id"`
+	NextIndex  int    `json:"next_index"`
+}
+
+// FileReplyBody is the payload for [InnerFileReply].
+type FileReplyBody struct {
+	TransferID string `json:"transfer_id"`
+	Accepted   bool   `json:"accepted"`
 }
 
 // FileChunkBody is the payload for [InnerFileChunk]. Bytes is base64 of the
@@ -377,7 +420,10 @@ type FileChunkBody struct {
 // previously sent message.
 type ReceiptBody struct {
 	MsgID string `json:"msg_id"`
-	State string `json:"state"` // "delivered" | "read"
+	// MsgIDs lists every message a "read" receipt covers (MsgID is the newest of them), so
+	// reading a long thread costs one frame. Older clients look only at MsgID.
+	MsgIDs []string `json:"msg_ids,omitempty"`
+	State  string   `json:"state"` // "delivered" | "read"
 }
 
 // TypingBody is the payload for [InnerTyping].
@@ -463,6 +509,36 @@ type AdminRename struct {
 	Auth     *AdminAuth `json:"auth,omitempty"`
 }
 
+// Shred kinds. ShredUser destroys one user's data on the device; ShredProfile destroys
+// everything the app holds on that device, every user included. ShredCancel (only in an
+// AdminShred) removes a queued order.
+const (
+	ShredUser    = "user"
+	ShredProfile = "profile"
+	ShredCancel  = "cancel"
+)
+
+// AdminShred queues a shred for a device (Kind user or profile) or cancels the queued
+// one (Kind cancel). The signature binds kind and device ("kind|device").
+type AdminShred struct {
+	DeviceID string     `json:"device_id"`
+	Kind     string     `json:"kind"`
+	Auth     *AdminAuth `json:"auth,omitempty"`
+}
+
+// ShredOrder is sent to a device: destroy your local data, then answer ShredDone.
+// Auto is true for the automatic order after repeated attempts on revoked credentials.
+type ShredOrder struct {
+	OrderID string `json:"order_id"`
+	Kind    string `json:"kind"`
+	Auto    bool   `json:"auto,omitempty"`
+}
+
+// ShredDone tells the relay the order was carried out (sent just before the process exits).
+type ShredDone struct {
+	OrderID string `json:"order_id"`
+}
+
 // ProfileUpdate tells a device its display name was changed by the admin.
 type ProfileUpdate struct {
 	DisplayName string `json:"display_name"`
@@ -474,7 +550,11 @@ type AdminRevoke struct {
 	Auth     *AdminAuth `json:"auth,omitempty"`
 }
 
-// AdminAlert is pushed to connected admin devices on the LAN. Kind "revoked_attempt":
+// AdminAlert is pushed to connected admin devices on the LAN. Kind "refused_attempt":
+// a connection was refused; Match carries the AttemptRecord reason, Path the entrance,
+// Count how many such attempts (same path, reason and source) were seen in the last
+// 24 hours (alerts fire at 1, 5, 25 and 100), DeviceID/Name what the caller claimed.
+// Kind "revoked_attempt":
 // something that looks like a revoked registration tried to come back. Match is
 // "key" (the enrolment carried the very same signing key), "id" (only the device ID
 // was presented; a resume proves the household passphrase, not the device key) or
@@ -493,6 +573,38 @@ type AdminAlert struct {
 	Signals  string `json:"signals,omitempty"`
 	NewName  string `json:"new_name,omitempty"` // display name the newcomer registered with
 	NewID    string `json:"new_device_id,omitempty"`
+	// Fingerprint is set on kind "pending_device": a new registration is waiting for approval.
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+// AdminAttempts asks for the most recent refused connection attempts.
+type AdminAttempts struct {
+	Limit int        `json:"limit,omitempty"` // 0 = relay default
+	Auth  *AdminAuth `json:"auth,omitempty"`
+}
+
+// AttemptRecord is one refused connection attempt. Reason is one of "bad_passphrase",
+// "client_too_old", "unknown_device", "denied_device", "revoked_device", "rate_limited",
+// "bad_handshake". Through the tunnel (Path "tunnel") the relay cannot see the real
+// source: RemoteHost is then the tunnel's own address and says nothing about the person.
+type AttemptRecord struct {
+	TS            int64  `json:"ts"` // unix seconds
+	Reason        string `json:"reason"`
+	Path          string `json:"path"` // "lan" | "tunnel" | "direct"
+	RemoteHost    string `json:"remote_host,omitempty"`
+	TLSHash       string `json:"tls_hash,omitempty"`
+	ClaimedID     string `json:"claimed_id,omitempty"`
+	ClaimedName   string `json:"claimed_name,omitempty"`
+	ClientKind    string `json:"client_kind,omitempty"`
+	ClientOS      string `json:"client_os,omitempty"`
+	ClientVersion string `json:"client_version,omitempty"`
+}
+
+// AdminAttemptList is the reply to AdminAttempts, newest first. Totals counts the
+// attempts kept per path and reason over the whole retention period.
+type AdminAttemptList struct {
+	Attempts []AttemptRecord `json:"attempts"`
+	Totals   map[string]int  `json:"totals,omitempty"` // key "path/reason"
 }
 
 // ClientFacts is what a device says about itself. Sig is the device's own
@@ -506,13 +618,20 @@ type ClientFacts struct {
 	BuildHash string `json:"build_hash,omitempty"` // sha256 of the running binary
 	Model     string `json:"model,omitempty"`
 	TZ        string `json:"tz,omitempty"`
-	Sig       string `json:"sig,omitempty"`
+	// Machine is a stable id of the physical machine or phone install, so the admin can see
+	// which users share one. Only the admin sees it. It is signed when present.
+	Machine string `json:"machine,omitempty"`
+	Sig     string `json:"sig,omitempty"`
 }
 
 // FactsMessage is the canonical byte string a device signs.
 func (f ClientFacts) FactsMessage(deviceID string) []byte {
-	return []byte(fmt.Sprintf("lanmsg-facts-v1|%s|%s|%s|%s|%s|%s|%s",
-		deviceID, f.Version, f.OS, f.Arch, f.BuildHash, f.Model, f.TZ))
+	base := fmt.Sprintf("lanmsg-facts-v1|%s|%s|%s|%s|%s|%s|%s",
+		deviceID, f.Version, f.OS, f.Arch, f.BuildHash, f.Model, f.TZ)
+	if f.Machine != "" {
+		base += "|" + f.Machine // older clients send none, and their signatures stay valid
+	}
+	return []byte(base)
 }
 
 // ConnRecord is one past or current connection of a device.
@@ -561,6 +680,11 @@ type DeviceReport struct {
 	LastRevokeMatch   string `json:"last_revoke_match,omitempty"`
 	LastRevokeSignals string `json:"last_revoke_signals,omitempty"`
 	LastRevokeName    string `json:"last_revoke_name,omitempty"`
+	// ShredPending is "user" or "profile" while a shred order waits for this device.
+	ShredPending string `json:"shred_pending,omitempty"`
+	ShredAuto    bool   `json:"shred_auto,omitempty"`
+	// Machine groups devices that report the same machine (from the signed facts).
+	Machine string `json:"machine,omitempty"`
 }
 
 // AdminDeviceList is the reply to AdminDevices.
@@ -568,6 +692,8 @@ type AdminDeviceList struct {
 	Devices []DeviceReport `json:"devices"`
 	// RequireApproval is the relay's current "hold every new device for admin approval" setting.
 	RequireApproval bool `json:"require_approval"`
+	// TypingIndicators is whether typing indicators are allowed (see Ready.NoTyping).
+	TypingIndicators bool `json:"typing_indicators"`
 }
 
 // AdminSetApproval turns "require admin approval for new devices" on or off. The

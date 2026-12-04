@@ -40,7 +40,9 @@ const (
 	EventError          EventKind = "error"           // a non-fatal error worth surfacing
 	EventPendingChanged EventKind = "pending_changed" // the admin pending-device list may have changed
 	EventAdminAlert     EventKind = "admin_alert"     // the relay wants the admin's attention (see Alert)
+	EventTyping         EventKind = "typing"          // a peer started or stopped typing (see Typing)
 	EventSelfRenamed    EventKind = "self_renamed"    // an admin changed this device's display name (see Name)
+	EventShredded       EventKind = "shredded"        // the administrator's shred order ran; Name is "user" or "profile". The data is gone: exit.
 
 	// EventUpdateAvailable: the relay is running a newer version than this
 	// client build. Soft notice only — the connection is unaffected.
@@ -67,6 +69,7 @@ type Event struct {
 	ServerVersion string                // EventUpdateAvailable
 	Alert         *proto.AdminAlert     // EventAdminAlert
 	Name          string                // EventSelfRenamed: the new display name
+	Typing        bool                  // EventTyping
 }
 
 // FileProgress reports how far a file transfer has got.
@@ -78,6 +81,7 @@ type FileProgress struct {
 	Total      int64
 	Complete   bool
 	Path       string // set on a completed inbound transfer
+	Note       string // outbound: what was done about hidden metadata (see FileMeta.Note)
 }
 
 // emit sends an event, dropping it if no one is listening fast enough (the UI
@@ -94,6 +98,9 @@ func (c *Client) emitConnState(s ConnState) {
 	c.state = s
 	c.mu.Unlock()
 	c.emit(Event{Kind: EventConnState, State: s})
+	if s != StateReady {
+		c.pauseAllInbound() // the connection is gone: say so, and resume by itself when it is back
+	}
 }
 
 func (c *Client) emitError(err error) {

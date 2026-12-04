@@ -291,6 +291,14 @@ func (c *Client) handshake(ctx context.Context, w *wsConn, enroll *proto.Enroll)
 			res.admin = rd.Admin
 			return res, nil
 
+		case proto.TypeShred:
+			// A revoked registration that keeps coming back is told to wipe itself before it is refused.
+			var so proto.ShredOrder
+			if err := env.Unmarshal(&so); err == nil {
+				c.handleShred(ctx, w, so)
+				return res, ErrShredded
+			}
+
 		default:
 			// The relay may interleave directory/presence frames; feed them to
 			// the normal handler so nothing is lost.
@@ -312,6 +320,7 @@ func (c *Client) applyProtocolGate(rd proto.Ready) {
 	c.mu.Lock()
 	c.serverVersion = rd.ServerVersion
 	c.mu.Unlock()
+	c.setNoTyping(rd.NoTyping)
 	if rd.ServerVersion != "" && version.Newer(rd.ServerVersion, version.Version) {
 		c.emit(Event{Kind: EventUpdateAvailable, ServerVersion: rd.ServerVersion})
 	}

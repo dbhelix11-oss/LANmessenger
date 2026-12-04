@@ -81,7 +81,7 @@ func (s *Server) handleAdminDevices(c *conn, env *proto.Envelope) {
 		c.sendError(env.ID, proto.ErrInternal, err.Error())
 		return
 	}
-	out := proto.AdminDeviceList{Devices: make([]proto.DeviceReport, 0, len(entries)), RequireApproval: s.requireApproval()}
+	out := proto.AdminDeviceList{Devices: make([]proto.DeviceReport, 0, len(entries)), RequireApproval: s.requireApproval(), TypingIndicators: !s.typingDisabled()}
 	for _, e := range entries {
 		rep := proto.DeviceReport{Entry: e, Fingerprint: fingerprintOf(e)}
 		if oc, ok := s.lookupConn(e.DeviceID); ok && oc.isReady() {
@@ -91,6 +91,12 @@ func (s *Server) handleAdminDevices(c *conn, env *proto.Envelope) {
 		s.store.revocationInfo(e.DeviceID, &rep)
 		if err := s.store.deviceRecords(e.DeviceID, &rep); err != nil {
 			s.log.Warn("device records failed", "device", e.DeviceID, "err", err)
+		}
+		if rep.Facts != nil {
+			rep.Machine = rep.Facts.Machine
+		}
+		if o, ok := s.store.getShred(e.DeviceID); ok {
+			rep.ShredPending, rep.ShredAuto = o.Kind, o.Auto
 		}
 		out.Devices = append(out.Devices, rep)
 	}
@@ -181,7 +187,7 @@ func (s *Server) handleClientFacts(c *conn, env *proto.Envelope) {
 		c.sendError(env.ID, proto.ErrBadRequest, err.Error())
 		return
 	}
-	for _, v := range []*string{&f.Version, &f.OS, &f.Arch, &f.BuildHash, &f.Model, &f.TZ} {
+	for _, v := range []*string{&f.Version, &f.OS, &f.Arch, &f.BuildHash, &f.Model, &f.TZ, &f.Machine} {
 		*v = clip(strings.TrimSpace(*v), 96)
 	}
 	verified := false
@@ -255,11 +261,10 @@ func (s *Server) revokedAttempt(c *conn, e proto.DirectoryEntry, match, signals,
 		Match: match, Path: c.path, Count: n, TS: now, Signals: signals, NewName: newName, NewID: newID}
 	// Only admin devices on the LAN are told; the numbers are also kept for
 	// Properties and for the console's next refresh.
-	for _, oc := range s.readyConns(nil) {
-		if oc.admin && adminPathOK(oc.path) {
-			oc.trySend(proto.TypeAdminAlert, "", alert)
-		}
+	if (match == "id" || match == "key") && n > 1 {
+		return // the first return is announced at once; later ones come as failed-attempt warnings (see strike)
 	}
+	s.alertAdmins(alert)
 }
 
 // checkRevokedFingerprints compares a new registration's connection with how each
@@ -379,6 +384,50 @@ func (s *Server) handleAdminRename(c *conn, env *proto.Envelope) {
 	}
 	if tc, ok := s.lookupConn(req.DeviceID); ok {
 		tc.trySend(proto.TypeProfileUpdate, "", proto.ProfileUpdate{DisplayName: name})
+	}
+	c.trySend(proto.TypeAdminOK, env.ID, nil)
+}
+
+// typingDisabled reads the live "typing indicators off" setting.
+func (s *Server) typingDisabled() bool {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	return s.cfg.DisableTyping
+}
+
+// handleAdminSetTyping switches typing indicators for the whole household, saves the
+// setting, and tells every connected client at once.
+func (s *Server) handleAdminSetTyping(c *conn, env *proto.Envelope) {
+	if !s.requireReady(c, env.ID) {
+		return
+	}
+	var req proto.AdminSetTyping
+	if err := env.Unmarshal(&req); err != nil {
+		c.sendError(env.ID, proto.ErrBadRequest, err.Error())
+		return
+	}
+	target := "off"
+	if req.Value {
+		target = "on"
+	}
+	if !s.adminAllowed(c, env, proto.TypeAdminSetTyping, target, req.Auth, false) {
+		return
+	}
+	s.cfgMu.Lock()
+	old := s.cfg.DisableTyping
+	s.cfg.DisableTyping = !req.Value
+	err := s.cfg.Save()
+	if err != nil {
+		s.cfg.DisableTyping = old
+	}
+	s.cfgMu.Unlock()
+	if err != nil {
+		c.sendError(env.ID, proto.ErrInternal, "could not save the setting: "+err.Error())
+		return
+	}
+	s.log.Info("admin changed typing indicators", "via", c.deviceID, "now", req.Value)
+	for _, oc := range s.readyConns(nil) {
+		oc.trySend(proto.TypeSettingsUpdate, "", proto.SettingsUpdate{NoTyping: !req.Value})
 	}
 	c.trySend(proto.TypeAdminOK, env.ID, nil)
 }

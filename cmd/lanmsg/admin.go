@@ -145,6 +145,7 @@ func (g *guiApp) adminWatch() {
 		for _, r := range reps {
 			m[r.Entry.DeviceID] = r
 		}
+		g.rememberMachines(m)
 		g.adminMu.Lock()
 		if !g.adminLockAt.IsZero() { // still unlocked
 			g.adminInfo = m
@@ -261,6 +262,7 @@ func (g *guiApp) openConsole() {
 	tabs := container.NewAppTabs(
 		container.NewTabItem("Pending", pending),
 		container.NewTabItem("Devices & keys", devices),
+		container.NewTabItem("Attempts", g.attemptsTab()),
 		container.NewTabItem("Relay settings", g.settingsTab()),
 	)
 	lock := widget.NewButton("Lock admin mode", func() {
@@ -341,6 +343,10 @@ func (g *guiApp) adminDecide(e proto.DirectoryEntry, approve bool) {
 		dialog.ShowError(err, g.win)
 		return
 	}
+	g.adminMu.Lock()
+	delete(g.pendingSeen, e.DeviceID)
+	g.adminMu.Unlock()
+	g.refreshRoster()
 	verb := "approved"
 	if !approve {
 		verb = "denied"
@@ -608,7 +614,30 @@ func (g *guiApp) confirmReauth(id, name string, after func()) {
 // onAdminAlert reacts to the relay's warning that a revoked registration tried to
 // return. It is shown even while admin mode is locked: it only reports.
 func (g *guiApp) onAdminAlert(a *proto.AdminAlert) {
-	if a == nil || a.Kind != "revoked_attempt" {
+	if a == nil {
+		return
+	}
+	if a.Kind == "refused_attempt" {
+		g.onRefusedAttemptAlert(a)
+		return
+	}
+	switch a.Kind {
+	case "shred_done", "shred_auto", "shred_unconfirmed", "failed_attempts":
+		g.onShredAlert(a)
+		return
+	}
+	if a.Kind == "pending_device" {
+		g.adminMu.Lock()
+		if g.pendingSeen == nil {
+			g.pendingSeen = map[string]proto.AdminAlert{}
+		}
+		g.pendingSeen[a.DeviceID] = *a
+		g.adminMu.Unlock()
+		g.showAlert("New user waiting for approval", fmt.Sprintf("%s has registered and is waiting for you to approve them.\nRight-click them in your contacts to use admin mode.", a.Name))
+		g.refreshRoster()
+		return
+	}
+	if a.Kind != "revoked_attempt" {
 		return
 	}
 	var msg string
@@ -625,12 +654,83 @@ func (g *guiApp) onAdminAlert(a *proto.AdminAlert) {
 		msg = fmt.Sprintf("%s, whose registration you revoked, tried to sign in again with the same device ID over the %s path. Attempt %d. It was refused.",
 			a.Name, orDash(a.Path), a.Count)
 	}
-	g.notify("Revoked device tried to return", msg)
+	if a.Match == "id" || a.Match == "key" {
+		msg += "\n\nEvery attempt like this is counted, and the THIRD one is answered with an automatic full shred (needs the app to be version 0.1.14 / Android 2.1.10 or newer)."
+	}
+	g.showAlert("Revoked device tried to return", msg)
 	g.setStatusLine("⚠ revoked device " + a.Name + " tried to return")
-	dialog.ShowInformation("Revoked device tried to return", msg, g.win)
 	g.adminMu.Lock()
 	g.adminInfoAt = time.Time{}
 	g.adminMu.Unlock()
+}
+
+// alertTTL is how long an admin alert's desktop notification and pop-up stay. Every
+// alert is also kept in the console's Attempts tab, so letting it go loses nothing.
+const alertTTL = 30 * time.Second
+
+// showAlert raises an admin alert as a desktop notification and a pop-up, both of
+// which go away by themselves after alertTTL. A newer alert replaces an older pop-up
+// instead of stacking on top of it.
+func (g *guiApp) showAlert(title, msg string) {
+	g.sendNotificationTTL(fyne.NewNotification(title, msg), alertTTL)
+	if g.alertDlg != nil {
+		g.alertDlg.Hide()
+	}
+	d := dialog.NewInformation(title, msg, g.win)
+	g.alertDlg = d
+	d.Show()
+	time.AfterFunc(alertTTL, func() {
+		fyne.Do(func() {
+			d.Hide()
+			if g.alertDlg == d {
+				g.alertDlg = nil
+			}
+		})
+	})
+}
+
+// onRefusedAttemptAlert reports a refused connection (see proto.AdminAlert, kind
+// "refused_attempt"). The relay only sends it at the 1st, 5th, 25th and 100th attempt
+// from one source in 24 hours, so a flood does not become a flood of pop-ups.
+func (g *guiApp) onRefusedAttemptAlert(a *proto.AdminAlert) {
+	what := clientcore.ReasonText(a.Match)
+	msg := fmt.Sprintf("A connection was refused: %s.\nEntrance: %s.\nFrom this source in the last 24 hours: %d.\n\n"+
+		"(You are told about the 1st, 5th, 25th and 100th attempt from one source only, so a flood does not bury you. Every attempt is counted and listed in the Attempts tab.)", what, clientcore.PathText(a.Path), a.Count)
+	if a.Name != "" || a.DeviceID != "" {
+		msg += fmt.Sprintf("\nIt claimed to be %q %s.", a.Name, a.DeviceID)
+	}
+	if a.Path == "tunnel" {
+		msg += "\n\nThrough the onion entrance the relay cannot see who it was, only that someone reached it."
+	}
+	msg += "\n\nFull history: Admin → Attempts."
+	g.showAlert("Refused connection attempt", msg)
+	g.setStatusLine("⚠ refused connection: " + what + " via " + orDash(a.Path))
+}
+
+// attemptsTab shows the relay's record of refused connection attempts: totals per
+// entrance and reason, then the newest attempts.
+func (g *guiApp) attemptsTab() fyne.CanvasObject {
+	text := widget.NewLabel("Loading…")
+	text.TextStyle = fyne.TextStyle{Monospace: true}
+	var load func()
+	load = func() {
+		text.SetText("Loading…")
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			l, err := g.client.AdminAttempts(ctx, 200)
+			fyne.Do(func() {
+				if err != nil {
+					text.SetText("Could not load: " + err.Error())
+					return
+				}
+				text.SetText(clientcore.FormatAttempts(l))
+			})
+		}()
+	}
+	load()
+	refresh := widget.NewButton("Refresh", func() { g.touchAdmin(); load() })
+	return container.NewBorder(refresh, nil, nil, nil, container.NewScroll(text))
 }
 
 // withRevoked adds the revoked registrations (known only to the unlocked admin) to
@@ -650,6 +750,16 @@ func (g *guiApp) withRevoked(entries []clientcore.RosterEntry) []clientcore.Rost
 		extra = append(extra, clientcore.RosterEntry{
 			Peer:        clientcore.Peer{DeviceID: id, DisplayName: r.Entry.DisplayName, State: proto.StateRevoked, SignPub: r.Entry.SignPub, BoxPub: r.Entry.BoxPub},
 			Fingerprint: r.Fingerprint,
+		})
+	}
+	for id, a := range g.pendingSeen {
+		if have[id] {
+			delete(g.pendingSeen, id) // approved (it is in the roster now) or otherwise settled
+			continue
+		}
+		extra = append(extra, clientcore.RosterEntry{
+			Peer:        clientcore.Peer{DeviceID: id, DisplayName: a.Name, State: proto.StatePending},
+			Fingerprint: a.Fingerprint,
 		})
 	}
 	sort.Slice(extra, func(i, j int) bool { return extra[i].DisplayName < extra[j].DisplayName })
@@ -734,6 +844,75 @@ func (g *guiApp) settingsTab() fyne.CanvasObject {
 			setChecked(ov.RequireApproval)
 		})
 	}()
+	return container.NewVBox(chk, note, widget.NewSeparator(), g.typingSetting(), widget.NewSeparator(), g.receiptSetting())
+}
+
+// typingSetting is the household switch for typing indicators (saved on the relay and
+// pushed to every connected client; advisory, because typing is sealed end to end).
+func (g *guiApp) typingSetting() fyne.CanvasObject {
+	note := widget.NewLabel("Loading…")
+	note.Wrapping = fyne.TextWrapWord
+	updating := false
+	var chk *widget.Check
+	set := func(on bool) {
+		updating = true
+		chk.SetChecked(on)
+		updating = false
+		if on {
+			note.SetText("Everyone sees \"is typing…\" while someone writes to them.")
+		} else {
+			note.SetText("Typing indicators are off for everyone. (Clients obey this; the relay cannot read typing messages to enforce it.)")
+		}
+	}
+	chk = widget.NewCheck("Show typing indicators", func(on bool) {
+		if updating {
+			return
+		}
+		g.touchAdmin()
+		go func() {
+			ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
+			defer cancel()
+			err := g.client.SetTypingIndicators(ctx, on)
+			fyne.Do(func() {
+				if err != nil {
+					dialog.ShowError(err, g.win)
+					set(!on)
+					return
+				}
+				set(on)
+				g.setStatusLine("typing indicators: " + map[bool]string{true: "on", false: "OFF"}[on])
+			})
+		}()
+	})
+	chk.Disable()
+	go func() {
+		ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
+		defer cancel()
+		ov, err := g.client.AdminOverview(ctx)
+		fyne.Do(func() {
+			if err != nil {
+				note.SetText("Could not read the relay's settings: " + err.Error())
+				return
+			}
+			chk.Enable()
+			set(ov.TypingIndicators)
+		})
+	}()
+	return container.NewVBox(chk, note)
+}
+
+// receiptSetting is this device's own read-receipt switch. It exists only in admin mode:
+// other people's devices always send read receipts.
+func (g *guiApp) receiptSetting() fyne.CanvasObject {
+	prefs := g.fapp.Preferences()
+	chk := widget.NewCheck("Tell senders when I have read their messages (this device only)", func(on bool) {
+		g.touchAdmin()
+		prefs.SetBool(prefReadReceipts, on)
+		g.client.SetSendReadReceipts(on)
+	})
+	chk.SetChecked(prefs.BoolWithFallback(prefReadReceipts, true))
+	note := widget.NewLabel("Off: senders never see \"read\" for messages you open. Everyone else's devices always send theirs.")
+	note.Wrapping = fyne.TextWrapWord
 	return container.NewVBox(chk, note)
 }
 

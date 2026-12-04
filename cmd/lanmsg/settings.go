@@ -11,6 +11,9 @@ import (
 
 const (
 	prefNotify = "notifications_enabled"
+	// prefReadReceipts: whether THIS device tells senders their messages were read. Changeable
+	// only inside admin mode; every other person's device always sends them.
+	prefReadReceipts = "send_read_receipts"
 )
 
 // showSettings opens the settings dialog.

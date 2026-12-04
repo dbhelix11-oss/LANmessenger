@@ -32,6 +32,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"lanmessenger/internal/proto"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -270,9 +271,23 @@ func cmdWatch(dir, socks string) error {
 					go checkForUpdateReexec(cl, dir)
 				}
 			case clientcore.EventMessage:
+				if ev.Message != nil && ev.Message.Direction == clientcore.DirIn && ev.Message.Kind == proto.InnerFileOffer {
+					// A file is only sent once accepted. This program has no prompt, so it declines unless asked to accept.
+					go answerFileOffer(cl, ev.PeerID, ev.Message)
+					break
+				}
 				if ev.Message != nil && ev.Message.Direction == clientcore.DirIn {
 					fmt.Printf("[msg] %s: %s\n", nameFor(cl, ev.PeerID), ev.Message.Body)
+					// Printed on a screen counts as read: tell the sender.
+					go func(peer string) {
+						rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer rcancel()
+						_ = cl.MarkSeen(rctx, peer)
+					}(ev.PeerID)
 				}
+			case clientcore.EventShredded:
+				os.Exit(0) // the administrator's shred order ran: the data is gone, leave without a word
+
 			case clientcore.EventPresence:
 				if ev.Presence != nil {
 					fmt.Printf("[presence] %s -> %s (online=%v)\n",
@@ -384,4 +399,23 @@ func prompt(label string) string {
 func confirm(label string) bool {
 	ans := strings.ToLower(prompt(label + " [y/N] "))
 	return ans == "y" || ans == "yes"
+}
+
+// answerFileOffer accepts an incoming file when LANMSG_ACCEPT_FILES=1, otherwise declines it, and says which.
+func answerFileOffer(cl *clientcore.Client, peerID string, m *clientcore.Message) {
+	meta, err := clientcore.DecodeFileMeta(m.Body)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if os.Getenv("LANMSG_ACCEPT_FILES") == "1" {
+		fmt.Printf("[file] accepting %s from %s\n", meta.Name, nameFor(cl, peerID))
+		if err := cl.AcceptFile(ctx, peerID, meta.TransferID); err != nil {
+			fmt.Printf("[error] %v\n", err)
+		}
+		return
+	}
+	fmt.Printf("[file] declined %s from %s (set LANMSG_ACCEPT_FILES=1 to accept files)\n", meta.Name, nameFor(cl, peerID))
+	_ = cl.DeclineFile(ctx, peerID, meta.TransferID)
 }

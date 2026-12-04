@@ -27,6 +27,8 @@ import (
 //	admin revoke NAME|ID     withdraw the registration but keep the record
 //	admin rename NAME|ID -as "New Name"   change the name everyone sees
 //	admin approval on|off|show   whether new devices must be approved
+//	admin attempts           refused connection attempts (wrong passphrase, revoked, ...)
+//	admin typing on|off|show whether typing indicators are allowed
 //	admin pending            devices waiting for approval
 //	admin approve NAME|ID    approve a pending device
 //	admin deny NAME|ID       deny a pending device
@@ -53,11 +55,11 @@ func cmdAdmin(dir string, args []string) error {
 		rest = fs.Args()[1:]
 	}
 	if len(words) == 0 {
-		return errors.New("admin needs one of: devices stats approval show rename revoke remove reauth pending approve deny")
+		return errors.New("admin needs one of: devices stats attempts approval typing show rename revoke remove reauth pending approve deny")
 	}
 	sub, target := words[0], strings.Join(words[1:], " ")
 	switch sub {
-	case "devices", "stats", "pending", "approval":
+	case "devices", "stats", "pending", "approval", "attempts", "typing":
 	case "show", "remove", "reauth", "revoke", "rename", "approve", "deny":
 		if target == "" {
 			return fmt.Errorf("admin %s needs a device name or id", sub)
@@ -115,6 +117,34 @@ func cmdAdmin(dir string, args []string) error {
 		}
 		for _, e := range list {
 			fmt.Printf("%-20s %s\n", e.DisplayName, e.DeviceID)
+		}
+		return nil
+	}
+
+	if sub == "attempts" {
+		l, err := cl.AdminAttempts(call, 0)
+		if err != nil {
+			return err
+		}
+		fmt.Print(clientcore.FormatAttempts(l))
+		return nil
+	}
+
+	if sub == "typing" {
+		switch strings.ToLower(target) {
+		case "on", "off":
+			if err := cl.SetTypingIndicators(call, strings.ToLower(target) == "on"); err != nil {
+				return err
+			}
+			fmt.Println("typing indicators are now", strings.ToLower(target))
+		case "", "show":
+			ov, err := cl.AdminOverview(call)
+			if err != nil {
+				return err
+			}
+			fmt.Println("typing indicators:", map[bool]string{true: "on", false: "OFF"}[ov.TypingIndicators])
+		default:
+			return errors.New("admin typing takes on, off or show")
 		}
 		return nil
 	}

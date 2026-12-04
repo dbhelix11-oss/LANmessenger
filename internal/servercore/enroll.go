@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"time"
 
 	"lanmessenger/internal/crypto"
 	"lanmessenger/internal/proto"
@@ -19,22 +20,25 @@ func (s *Server) resumeDevice(c *conn, deviceID string) error {
 	entry, err := s.store.getDevice(deviceID)
 	if err != nil {
 		if errors.Is(err, errNoDevice) {
+			s.strike(c, deviceID, reasonUnknownDevice)
 			c.sendError("", proto.ErrNotFound, "unknown device; enroll again")
-			return errors.New("resume: unknown device")
+			return errUnknownDevice
 		}
 		return err
 	}
 
 	switch entry.State {
 	case proto.StateDenied:
+		s.strike(c, entry.DeviceID, reasonDeniedDevice)
 		c.sendError("", proto.ErrForbidden, "this device was denied")
-		return errors.New("resume: denied device")
+		return errDeniedDevice
 	case proto.StateRevoked:
 		// The household passphrase was proven, but the device key was not, so
 		// this only matches on the device ID.
 		s.revokedAttempt(c, entry, "id", strings.Join(fingerprintSignalsFor(s, c, entry.DeviceID), ","), "", entry.DeviceID)
+		s.strike(c, entry.DeviceID, reasonRevokedDevice)
 		c.sendError("", proto.ErrForbidden, "this registration was revoked")
-		return errors.New("resume: revoked device")
+		return errRevokedDevice
 	case proto.StatePending:
 		c.deviceID = entry.DeviceID
 		c.entry = entry
@@ -64,6 +68,7 @@ func (s *Server) enrollDevice(ctx context.Context, c *conn) error {
 	}
 
 	name := strings.TrimSpace(en.DisplayName)
+	c.claimedName = clip(name, maxDisplayNameLen)
 	if name == "" || len(name) > maxDisplayNameLen {
 		c.sendError("", proto.ErrBadRequest, "display name must be 1..64 characters")
 		return errors.New("enroll: bad display name")
@@ -93,11 +98,13 @@ func (s *Server) enrollDevice(ctx context.Context, c *conn) error {
 				match = "key"
 			}
 			s.revokedAttempt(c, prev, match, strings.Join(fingerprintSignalsFor(s, c, prev.DeviceID), ","), name, deviceID)
+			s.strike(c, prev.DeviceID, reasonRevokedDevice)
 			c.sendError("", proto.ErrForbidden, "this registration was revoked")
-			return errors.New("enroll: revoked device")
+			return errRevokedDevice
 		case proto.StateDenied:
+			s.strike(c, prev.DeviceID, reasonDeniedDevice)
 			c.sendError("", proto.ErrForbidden, "this device was denied")
-			return errors.New("enroll: denied device")
+			return errDeniedDevice
 		}
 	}
 
@@ -142,6 +149,9 @@ func (s *Server) enrollDevice(ctx context.Context, c *conn) error {
 	if err := c.send(proto.TypeEnrollResult, "", proto.EnrollResult{DeviceID: deviceID, State: state}); err != nil {
 		return err
 	}
+	if state == proto.StatePending {
+		s.pendingAlert(entry)
+	}
 
 	if state == proto.StateActive {
 		s.markReady(c, entry)
@@ -163,6 +173,7 @@ func (s *Server) markReady(c *conn, entry proto.DirectoryEntry) {
 		c.setStatus(last.Status, last.Message)
 	}
 	c.ready.Store(true)
+	s.store.clearStrikes(entry.DeviceID) // a good sign-in ends any run of failures
 }
 
 // afterReady performs the sends every freshly-ready connection needs: the ready
@@ -175,7 +186,9 @@ func (s *Server) afterReady(c *conn) {
 		ServerVersion:    version.Version,
 		MinClientVersion: s.cfg.MinClientVersion,
 		DisplayName:      c.entry.DisplayName,
+		NoTyping:         s.typingDisabled(),
 	})
+	s.deliverShred(c) // a queued shred goes first: nothing else is worth sending to a device that is about to be wiped
 
 	entries, err := s.store.listDevicesByState(proto.StateActive)
 	if err != nil {
@@ -234,4 +247,21 @@ func fingerprintSignalsFor(s *Server, c *conn, id string) []string {
 		}
 	}
 	return nil
+}
+
+// pendingAlert tells the admin devices on the LAN that a new registration is waiting for approval,
+// so it can appear in their contact list (with the fingerprint to check) without polling.
+func (s *Server) pendingAlert(e proto.DirectoryEntry) {
+	fp := ""
+	if sp, err := crypto.DecodeSignPub(e.SignPub); err == nil {
+		if bp, err := crypto.DecodeKey32(e.BoxPub); err == nil {
+			fp = crypto.Fingerprint(sp, bp)
+		}
+	}
+	alert := proto.AdminAlert{Kind: "pending_device", DeviceID: e.DeviceID, Name: e.DisplayName, TS: time.Now().Unix(), Fingerprint: fp}
+	for _, oc := range s.readyConns(nil) {
+		if oc.admin && adminPathOK(oc.path) {
+			oc.trySend(proto.TypeAdminAlert, "", alert)
+		}
+	}
 }

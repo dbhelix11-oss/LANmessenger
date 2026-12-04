@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 
 	"lanmessenger/internal/clientcore"
@@ -83,8 +84,12 @@ type guiApp struct {
 	adminLockAt    time.Time // when the idle lock fires; zero while locked
 	adminWatchOnce sync.Once
 	adminInfo      map[string]proto.DeviceReport // admin-only extras for the roster
+	groupMarks     map[string]string             // ┏ ┣ ┗ bracket piece per person in a same-machine group
+	machines       map[string]string             // remembered machine id per person (machines.json), for grouping
+	pendingSeen    map[string]proto.AdminAlert   // registrations waiting for approval, learned from relay alerts (shown in the roster)
 	adminInfoAt    time.Time
 	adminCountdown *widget.Label // in the open console, nil otherwise
+	alertDlg       dialog.Dialog // the pop-up for the latest admin alert (replaced, and hidden after alertTTL)
 
 	// adminReload, when set, refreshes the open admin panel.
 	adminReload func()

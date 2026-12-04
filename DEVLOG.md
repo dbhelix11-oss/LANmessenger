@@ -1290,3 +1290,74 @@ Approved steps:
    to learn whether already-enrolled devices survive a passphrase change (TODO.md
    says resume proves only the household passphrase, so they may have to re-enroll).
 3. Router steps one command at a time, over the user-opened shared ssh socket.
+
+
+## 2026-12-03 — Plan (approved): attempt console, indicators, file transfer, Android queue and clipboard
+
+Full text: `~/.claude/plans/foamy-riding-dahl.md`. Order approved by the user:
+1. Connection-attempt alert console (relay): migration `0005_refused_attempts`, `recordRefusal` at every refusal
+   site, signed `admin_attempts` frame, escalating `AdminAlert` (first, then 5/25/100 repeats), GUI Attempts tab,
+   `lanmsg-cli admin attempts`. No lockout.
+2. Admin-alert desktop notifications and pop-up dialogs expire after 30 s (alerts stay in the Attempts tab).
+2b. Android send queue for bad reception (user-reported: 5 sends lost on spotty cell): persistent outbox, QUEUED
+   mark, flushed on reconnect, SENT when the relay accepts, dedupe by message id.
+3. Typing indicator (relay setting, admin toggle, advisory because typing is sealed inside the Inner) and read
+   receipts (`StateRead`, own sending switchable, others always send). Marks: red unread, green read, glyphs differ too.
+4. File transfer between clients incl. Android (save link opens the system save dialog), stdlib-only lossless
+   metadata stripping for JPEG/PNG/WebP/GIF, chat progress line with size, rate and time left.
+   Deferred (TODO.md): metadata in PDF/Office/audio/video/HEIC (needs a library or external tool, needs consent).
+5. Android clipboard: long-press copy in the messenger; check why SSH terminal copy fails.
+
+
+## 2026-12-03 — Built: attempt console, indicators, files, Android queue and clipboard
+
+What changed from the plan, and why:
+- **Android "lost messages" root cause.** Android already had an outbox, but a write onto a half-dead socket succeeded
+  (kernel buffer) so the message was marked sent and removed. Fix: keep it in the outbox until a ping sent right after
+  it is answered (the relay replies in order, so the pong proves it was read). Duplicates after a resend are harmless
+  (receivers dedupe by message id). Also retry at once on a network-available callback.
+- **Status words instead of check marks** (user request mid-build): queued grey, sent/delivered red "not read yet",
+  read green.
+- **Read receipt on the admin's own device only** is a local preference shown only in admin mode; the typing switch is a
+  relay setting pushed to clients and honoured by them (advisory).
+- **Relay frame limit** (20 frames per 10 s per device) would have broken any file over about 9 MB; both clients now
+  pace chunks (600 ms). Reading the limit from the relay in the `ready` frame is a possible later refinement.
+- **Metadata stripping** is lossless byte-level surgery, not re-encoding; JPEG keeps only EXIF Orientation because phone
+  photos are stored sideways. Verified Go to Java and Java to Go against the real relay (interop 33 checks).
+- Not done on purpose: stripping of PDF/Office/audio/video/HEIC (needs a library or tool: TODO.md), admin conversation
+  tree (TODO.md, needs a privacy decision because content is end-to-end encrypted).
+- Not exercised: the GUI pop-ups, tab, status words and typing line on screen; the Android app on a device. Builds
+  and unit/interop tests pass.
+
+- Decision (user, 2026-12-03): the typing switch stays an advisory preference (typing remains sealed end to end). Router helper `lanmsg-server.setpass` deleted from the router the same day.
+
+- Deployed 2026-12-03 evening: relay 0.1.6 on the router (old build kept as bin/lanmsg-server.prev), manifest seq 10 staged (GUI 0.1.6, remote CLI 0.1.6, Android 2.1.0). Rollback: mv lanmsg-server.prev over lanmsg-server, then restart.
+
+
+## 2026-12-03 — Plan (approved): resumable file transfers
+
+Trigger: on a spotty connection a file to the Android phone stalled and stayed stuck. Today any send error fails the sender for good and the receiver waits forever (an out-of-order chunk aborts it).
+
+Design:
+- **Receiver keeps what it has.** The partial file stays; progress is "next chunk index" (chunks are fixed size, so it is `partial size / chunk size`, and the partial file is cut back to that boundary on resume). The checksum is computed over the whole file at the end instead of incrementally, so a resume needs no saved hash state.
+- **New sealed message `file_resume {transfer_id, next_index}`.** From the receiver it means "continue from this chunk". From the sender with `next_index = -1` it means "I am back, tell me where you are"; the receiver answers with its own `file_resume`. Relay unchanged (it cannot read these).
+- **Automatic:** when a client becomes READY again it sends `file_resume` for every paused incoming transfer, and a sender whose transfer is paused pings every few seconds until answered. No new relay version needed.
+- **Sender holds its prepared file** (already cleaned and hashed) and a send error now means "paused", not "failed": it waits (up to 30 min) for a `file_resume`, then streams again from the asked index. Stale or duplicate chunks (index below next) are ignored; a gap pauses the transfer and asks for a resume.
+- **Manual:** a transfer that stops getting chunks for 30 s, or whose connection dropped, shows as "paused" with a **Resume** button in the same place Accept/Decline appear (desktop and Android). The sender shows "paused, waiting for them to resume".
+- **Limit (stated, not hidden):** both apps must stay running. A receiver restart keeps the partial file but the sender's copy is gone if the sender restarted, so the transfer then cannot be completed (it says so). Persisting transfer state across restarts is a possible later step.
+- Tests: Go integration test that drops the receiver mid-transfer and resumes; Android interop gets the same case.
+
+## Plan (approved): remote shred (user / profile), automatic shred on the third revoked attempt, same-machine grouping (2026-12-04)
+
+Asked for by the owner; design from TODO.md "Remote shred", extended by the owner's two additions.
+
+- **Queue on the relay** (migration 0006 `shred_orders`: device, kind user|profile, queued by, auto flag, time). One order per device. Survives a relay restart. Queued with a signed admin frame (`admin_shred`, LAN only, admin key password), never for the admin's own device. `kind = cancel` removes it. Revoked/denied/pending devices cannot have one queued (they cannot connect to receive it).
+- **Delivery**: the relay sends a `shred` frame right after `ready` (and at once if the device is already connected). The client shreds with no prompt, answers `shred_done`, and the relay then clears the order and sends the admin a loud, non-expiring alert naming the user and kind. If the connection closes before the answer, the order stays queued and the alert says "sent, not confirmed".
+- **Shred user**: that user's identity, contacts, history, files and local password overwritten with zeros, then deleted. **Shred profile**: everything on the device (Android: every user slot, saved profiles, knock secret, keys, then `clearApplicationUserData()`; desktop: the whole config folder). The app cannot uninstall itself silently.
+- **Trust**: the order comes from the relay the client already trusts through its pinned certificate; a controlling relay could shred anyone (as it can already revoke). An admin-signed order checked by clients is possible later.
+- **Pending indicator** (user/profile) in the admin's contact list and Properties; right-click "Cancel pending shred".
+- **Automatic**: when a REVOKED registration signs in with its own device ID (match "id" or "key", NOT a mere resemblance) for the third time, the relay does not only refuse it: it sends a profile shred and then the usual refusal, and alerts the admin. Count only those two match kinds since the revocation.
+- **Same-machine grouping**: `client_facts` gains a signed `machine` field (Android: a random per-install id shared by all user slots; desktop: hash of the machine id). The admin's contact list groups entries sharing it. Admin-only information.
+- Order of work: relay + proto, desktop client, Android client, admin menus/indicators, grouping, tests, then version bumps and signing.
+
+Built 2026-12-04 (relay 0.1.14 / GUI 0.1.14 / Android 2.1.10): everything in the plan above. Tests: `shred_test.go` (queue, pending, cancel, delivery on reconnect, loud alert, third-attempt automatic shred) and the facts-with-machine layout in both Go and Java. Not exercised on screen or a phone. Incident: the disk filled (100%) while a Python edit rewrote `MessengerService.java`; the file was truncated and rebuilt from the cut point plus the notification methods taken from git HEAD (compiles, 173+ Android checks pass); worth a quick look at that file's notification code before release.

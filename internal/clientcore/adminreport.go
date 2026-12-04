@@ -190,3 +190,71 @@ func clipRunes(s string, n int) string {
 	}
 	return s
 }
+
+// ReasonText says in plain words why a connection was refused.
+func ReasonText(reason string) string {
+	switch reason {
+	case "bad_passphrase":
+		return "wrong household passphrase"
+	case "client_too_old":
+		return "client build too old"
+	case "unknown_device":
+		return "device ID not registered"
+	case "denied_device":
+		return "device was denied"
+	case "revoked_device":
+		return "revoked device tried to return"
+	case "rate_limited":
+		return "too many connection attempts"
+	case "bad_handshake":
+		return "broken handshake (not this app?)"
+	}
+	return reason
+}
+
+// PathText names an entrance: "tunnel" is the Tor/onion entrance, where the real
+// source address is never visible to the relay.
+func PathText(path string) string {
+	switch path {
+	case "tunnel":
+		return "tunnel (onion; source hidden)"
+	case "lan":
+		return "home network"
+	case "direct":
+		return "direct (public address)"
+	}
+	return orDash(path)
+}
+
+// FormatAttempts renders the refused-attempt history as plain text: totals first,
+// then one line per attempt.
+func FormatAttempts(l proto.AdminAttemptList) string {
+	var b strings.Builder
+	if len(l.Attempts) == 0 {
+		return "(no refused connection attempts on record)\n"
+	}
+	keys := make([]string, 0, len(l.Totals))
+	for k := range l.Totals {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b.WriteString("Totals on record:\n")
+	for _, k := range keys {
+		path, reason, _ := strings.Cut(k, "/")
+		fmt.Fprintf(&b, "  %5d  %-32s via %s\n", l.Totals[k], ReasonText(reason), PathText(path))
+	}
+	b.WriteString("\nNewest first:\n")
+	for _, a := range l.Attempts {
+		who := ""
+		if a.ClaimedName != "" || a.ClaimedID != "" {
+			who = fmt.Sprintf("  claimed %q %s", a.ClaimedName, a.ClaimedID)
+		}
+		client := strings.TrimSpace(a.ClientKind + " " + a.ClientOS + " " + a.ClientVersion)
+		host := ""
+		if a.Path != "tunnel" && a.RemoteHost != "" {
+			host = "  from " + a.RemoteHost
+		}
+		fmt.Fprintf(&b, "%s  %-32s %s%s  [%s]%s\n", ts(a.TS), ReasonText(a.Reason), a.Path, host, orDash(client), who)
+	}
+	return b.String()
+}

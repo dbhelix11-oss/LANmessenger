@@ -49,6 +49,38 @@ outside (tunnel/onion) path first, the LAN path as well.
 - Needs a relay change (new table/migration), an admin frame to read it, and a GUI/CLI view; clients need no change.
 - Consider throttling/lockout after repeated bad passphrases (separate decision, not assumed).
 
+## Metadata stripping beyond images (raised by the user 2026-12-03, deferred)
+The file-transfer work strips metadata losslessly from JPEG, PNG, WebP and GIF using only the standard library.
+Not covered: PDF (author, producer, XMP), Office documents (author, revision history), audio/video tags and embedded
+GPS, HEIC/HEIF. Those need a PDF/media library or an external tool such as exiftool, which needs the user's
+explicit consent (no automatic tool acquisition). Until then the sender sees "may carry metadata, sent as is".
+
+## Admin mode: collapsible conversation tree under each user (raised by the user 2026-12-03)
+Wanted: in admin mode, under each user's name a collapsible tree (click to expand/collapse) listing all the
+conversations that person has had with anyone else registered on the messenger.
+- What is possible today: messages are end-to-end encrypted (sealed with the recipient's key inside the `Inner`), so the
+  relay can see who sent to whom and when, never what was said. It also keeps no history: it only holds a message while
+  the recipient is offline, then deletes it. So the tree can show partners, counts and first/last time only if the relay
+  starts recording that metadata (a new table per sender/recipient pair, no content), which is a privacy decision to make
+  explicitly (retention, whether users are told).
+- Showing message CONTENT to the admin is not possible without breaking end-to-end encryption (e.g. key escrow or
+  copying every message to the admin's key). Not assumed; needs a separate, explicit decision by the user.
+- Needs: relay migration + recording in `handleMsg`, an admin frame (signed, LAN only) to read it, and a GUI tree widget
+  in Devices & keys (plus `lanmsg-cli admin show` lines).
+
+## Several people on one device, grouped (raised by the user 2026-12-03)
+Wanted: a messenger menu item "Add a new user" so more than one name can be registered on the same device, with a clear
+indicator (for example grouping the names under one heading) that they are the same device.
+- Today the relay's identity is the device's signing key: one key = one name. Two names on one device therefore need
+  either (a) one extra key pair per extra name, each enrolled separately, with the app holding several identities and a
+  way to switch between them, or (b) one device key with several display names ("profiles") registered under it.
+- Grouping needs the relay to know which registrations belong together. Cleanest is (b): the relay keeps one device and a
+  list of names, and the roster draws them as a group. (a) would need a signed statement from each extra key naming the
+  main device so nobody can claim to be someone else's second user.
+- Open questions for the user: who may add a name (anyone, or only after admin approval), whether a message to a name
+  is readable by every name on that device (shared key under (b), separate under (a)), and how read receipts and typing
+  show per name. Needs a design discussion before any code.
+
 ## Android: messenger port belongs in the profile, not hardcoded (raised by the user 2026-12-03)
 Today `8443` is baked into the AndroidSSH app (`MsgConfig.java` defaults `relayPort`/`directPort`, `MsgConfig.decode`
 fallbacks, and the initial value in `MessengerSetupDialog.java`), and the setup dialog shows a Port field every time.
@@ -113,3 +145,35 @@ The owner would like to present a different display name to each person. Today t
 and every client resolves senders by device ID, so this needs per-viewer names in the relay's directory (and a signed way to
 set them), or a local-only nickname layer in each client. Much more work than the admin rename (option B), which is the
 version being built first.
+
+## Banning (discussed 2026-12-03, needs its own design conversation)
+- The roster menu for someone waiting for approval already has a "Ban…" item (admin mode, after the password); it only explains that banning is not built.
+- Open design question: what a ban rests on. An IP address means nothing through Tor, so candidates are the key hash/fingerprint, the TCP/TLS fingerprint of the client, and other signals. The owner already knows the means; the conversation is about which to use and how they combine. Related: the revoked-registration warnings in admin mode.
+
+## Remote shred ("shred user" / "shred profile") (asked 2026-12-03; BUILT 2026-12-04 in relay/GUI 0.1.14, Android 2.1.10; not yet tried on screen or a device)
+- Built: queue/cancel with the admin key, delivery after `ready`, desktop and Android wipe, loud non-expiring alert, pending badge, automatic profile shred on the 3rd attempt on a revoked registration, same-machine grouping in the admin's contacts. Design in DEVLOG ("Plan (approved): remote shred").
+- Still open from the original wish list: a line for shred events in the Attempts/alert log (today only the live alert exists); the banning and admin-signed-order ideas; "same device" grouping for NON-admin views (deliberately admin-only).
+- Admin right-click items on a user: **Shred user** and **Shred profile**, each with a confirmation on the admin's side.
+- Confirming does not act at once: it QUEUES a warningless shredding that runs the moment that user's app reconnects (no prompt, no notice on their screen first).
+  - *Shred user*: that one user's data on the device (identity, contacts, history, files) is overwritten and deleted.
+  - *Shred profile*: the whole profile and ALL user data on that device, including other users registered on the same phone.
+- Same-device rule the owner described: if the shred is queued against one user who shares a device with others, the others can still connect normally until the queued user connects; at that moment everything on the device is shredded, even for users with no shred pending of their own.
+- To decide when designing: where the queue lives (relay vs. admin-signed order held by the relay), how the order is authenticated so nobody else can trigger it, what happens to a user who never reconnects, whether the admin can cancel a queued shred, and how this interacts with the planned "same device" grouping of users (see the several-users-on-one-device item).
+- Added by the owner (2026-12-03), part of the shred design above:
+  - **Loud notice on execution:** when a queued shred actually runs, the admin must be told loudly (a pop-up and notification that do NOT expire after 30 s like ordinary alerts, plus a line in the Attempts/alert log), naming the profile or user it was queued on.
+  - **Pending indicator:** a user with a shred queued shows an indicator in the admin's contacts list (and Properties) saying whether a *user shred* or a *full profile shred* is pending, until it runs or is cancelled.
+- Question from the owner (2026-12-03): can the Android app be uninstalled without confirmation during a total shred? Answer found while planning (verify on a real device before relying on it): **no, not by the app itself.** Android always shows the system "Do you want to uninstall this app?" dialog for an ordinary app (ACTION_DELETE / ACTION_UNINSTALL_PACKAGE, PackageInstaller.uninstall); the REQUEST_DELETE_PACKAGES permission only allows asking. Silent uninstall exists only for a device owner / managed-profile app (an enterprise "device policy controller"), or with root, neither of which fits a personal phone. What the app CAN do without asking: overwrite and delete its own files, delete its Keystore keys, and call ActivityManager.clearApplicationUserData(), which wipes ALL the app's data and kills it, leaving an empty installed shell that asks to be set up again. Recommended design: shred files, delete the Keystore keys, then clearApplicationUserData(); optionally also raise the system uninstall prompt afterwards (the person still has to tap OK).
+
+## Automatic hash checking, shown to both sides (asked 2026-12-03)
+- Today the receiver already checks the whole file's SHA-256 against the offer, but only silently (a mismatch deletes the file and raises an error); the sender is told "complete" when the last chunk is handed to the relay, not when the receiver's check passed.
+- Wanted: the receiver reports the result back (a new sealed message: verified, or mismatch with the received hash), the sender's row then says "Complete, verified" (or a loud "damaged in transit, resend" with a one-tap resend), and both rows can show the short hash. A mismatch should also offer an automatic retry. Needs a protocol addition on both clients, so it is a later build.
+
+## Graphics/UX: Connect / Disconnect button on the Android messenger (asked 2026-12-04; BUILT in Android 2.1.12, not seen on a device; with several or no users the button is hidden)
+- Where: on the messenger screen, next to the UPDATE button.
+- States (one button, one place):
+  - **Green "Connect"** (brighter green): shown while disconnected. Pressing it connects.
+  - **Red "Disconnect"**: shown while connected. Pressing it disconnects, and the button goes back to green Connect.
+  - **Grey "Reconnecting…"**: shown while the app is reconnecting by itself after a drop. It does nothing when pressed (no action in that state).
+- Gate: the button works only when exactly one user is registered on the phone, whether or not that user has been approved yet. With several users the menu's Connect (with its picker of users) stays the way in; with none, the menu's "Register user" stays.
+  - To confirm with the owner when this is built: with several users, should the button be hidden, or grey, or open the same user picker as the menu?
+- Notes for the build: the states already exist in the messenger service (OFFLINE, CONNECTING, SIGNING_IN, READY, PENDING_APPROVAL, FAILED), so the button only needs to follow them; "reconnecting" is CONNECTING or SIGNING_IN that follows a drop, not a first connect. A user with a local password must still unlock before connecting (same flow as the menu). Desktop GUI has no equivalent request yet.

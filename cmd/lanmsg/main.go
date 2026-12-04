@@ -107,6 +107,7 @@ func (g *guiApp) startExistingClient() {
 
 // startClient starts the connection loop and the event pump exactly once.
 func (g *guiApp) startClient() {
+	g.client.SetSendReadReceipts(g.fapp.Preferences().BoolWithFallback(prefReadReceipts, true))
 	if err := g.client.Start(g.ctx); err != nil {
 		dialog.ShowError(err, g.win)
 		return

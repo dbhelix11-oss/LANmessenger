@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"lanmessenger/internal/proto"
 	"lanmessenger/internal/store"
@@ -25,6 +26,8 @@ const (
 	StateReceived  MessageState = "received"
 	StateSent      MessageState = "sent"      // handed to the relay
 	StateDelivered MessageState = "delivered" // peer acked
+	StateRead      MessageState = "read"      // outbound: the peer opened the conversation and saw it
+	StateSeen      MessageState = "seen"      // inbound: this person has seen it (receipt sent unless switched off)
 	StateQueued    MessageState = "queued"    // composed offline, in the outbox
 	StateFailed    MessageState = "failed"
 )
@@ -230,8 +233,36 @@ VALUES (?, ?, ?, ?, ?, ?, unixepoch(), ?)`,
 
 func (s *clientStore) setMessageState(msgID, peerID string, dir Direction, st MessageState) error {
 	_, err := s.db.Exec(`
-UPDATE messages SET state = ? WHERE msg_id = ? AND peer_id = ? AND direction = ?`,
-		string(st), msgID, peerID, string(dir))
+UPDATE messages SET state = ? WHERE msg_id = ? AND peer_id = ? AND direction = ?
+AND NOT (state = 'read' AND ? <> 'read')`, // a late "delivered" never undoes "read"
+		string(st), msgID, peerID, string(dir), string(st))
+	return err
+}
+
+// unseenFrom lists the ids of text messages from peerID not yet seen, oldest first,
+// limited to those received since "since".
+func (s *clientStore) unseenFrom(peerID string, since time.Time) ([]string, error) {
+	rows, err := s.db.Query(`
+SELECT msg_id FROM messages WHERE peer_id = ? AND direction = 'in' AND kind = 'text' AND state = 'received' AND created_at >= ?
+ORDER BY id`, peerID, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// markSeen moves every unread inbound message from peerID to "seen".
+func (s *clientStore) markSeen(peerID string) error {
+	_, err := s.db.Exec(`UPDATE messages SET state = 'seen' WHERE peer_id = ? AND direction = 'in' AND state = 'received'`, peerID)
 	return err
 }
 

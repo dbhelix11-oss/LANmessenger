@@ -50,7 +50,13 @@ type Client struct {
 
 	transfersMu sync.Mutex
 	transfers   map[string]*inboundTransfer
+	sends       map[string]*sendSession // outgoing transfers that may still be asked to resume
+	offers      map[string]pendingOffer // incoming offers waiting for the person to accept or decline
+	replies     map[string]chan bool    // outgoing offers waiting for the recipient's answer
 
+	ind indicators // typing and read-receipt state (indicators.go)
+
+	shredded  bool // the local data was destroyed on the administrator's order
 	runCancel context.CancelFunc
 	wg        sync.WaitGroup
 }
@@ -90,6 +96,9 @@ func New(cfg *Config, logger *slog.Logger) (*Client, error) {
 		peerPresence: map[string]proto.PresenceUpdate{},
 		pending:      map[string]chan *proto.Envelope{},
 		transfers:    map[string]*inboundTransfer{},
+		sends:        map[string]*sendSession{},
+		offers:       map[string]pendingOffer{},
+		replies:      map[string]chan bool{},
 	}, nil
 }
 
@@ -255,7 +264,7 @@ func (c *Client) runLoop(ctx context.Context) {
 		c.setConn(nil)
 		c.emitConnState(StateDisconnected)
 
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, ErrShredded) {
 			return
 		}
 		if err != nil {
@@ -326,6 +335,9 @@ func (c *Client) readLoop(ctx context.Context, w *wsConn) error {
 			return err
 		}
 		c.dispatch(ctx, w, env)
+		if c.isShredded() {
+			return ErrShredded
+		}
 	}
 }
 

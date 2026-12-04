@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -337,9 +338,8 @@ func TestFileTransfer(t *testing.T) {
 	}
 	want := sha256.Sum256(payload)
 
-	if _, err := dad.SendFile(context.Background(), mom.DeviceID(), src); err != nil {
-		t.Fatalf("SendFile: %v", err)
-	}
+	sendErr := make(chan error, 1)
+	go func() { _, err := dad.SendFile(context.Background(), mom.DeviceID(), src); sendErr <- err }()
 
 	// Wait for Mom's completion event.
 	var gotPath string
@@ -347,6 +347,13 @@ func TestFileTransfer(t *testing.T) {
 	for gotPath == "" {
 		select {
 		case ev := <-mom.Events():
+			if ev.Kind == clientcore.EventMessage && ev.Message != nil && ev.Message.Kind == proto.InnerFileOffer && ev.Message.Direction == clientcore.DirIn {
+				if meta, err := clientcore.DecodeFileMeta(ev.Message.Body); err == nil {
+					if err := mom.AcceptFile(context.Background(), ev.PeerID, meta.TransferID); err != nil {
+						t.Fatalf("AcceptFile: %v", err)
+					}
+				}
+			}
 			if ev.Kind == clientcore.EventFileProgress && ev.Progress != nil &&
 				ev.Progress.Complete && ev.Progress.Direction == clientcore.DirIn {
 				gotPath = ev.Progress.Path
@@ -564,4 +571,154 @@ func TestClearHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "Mom got message sent after clear", 5*time.Second, func() bool { return hist(mom, dad.DeviceID()) == 1 })
+}
+
+// A declined file is never sent: the sender hears "declined" and the recipient writes nothing.
+func TestFileDeclined(t *testing.T) {
+	addr, fp := startRelay(t, false)
+	dad := newClient(t, addr, fp)
+	if _, err := dad.Enroll(context.Background(), "Dad", relayPassphrase); err != nil {
+		t.Fatal(err)
+	}
+	momDownloads := t.TempDir()
+	mom := newClientWithDownloads(t, addr, fp, momDownloads)
+	if _, err := mom.Enroll(context.Background(), "Mom", relayPassphrase); err != nil {
+		t.Fatal(err)
+	}
+	if err := dad.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := mom.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, dad, clientcore.StateReady, 5*time.Second)
+	waitState(t, mom, clientcore.StateReady, 5*time.Second)
+	waitFor(t, "Dad sees Mom", 5*time.Second, func() bool {
+		r, _ := dad.Roster()
+		for _, e := range r {
+			if e.DeviceID == mom.DeviceID() {
+				return true
+			}
+		}
+		return false
+	})
+	src := filepath.Join(t.TempDir(), "x.bin")
+	if err := os.WriteFile(src, make([]byte, 100_000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sendErr := make(chan error, 1)
+	go func() { _, err := dad.SendFile(context.Background(), mom.DeviceID(), src); sendErr <- err }()
+	deadline := time.After(10 * time.Second)
+	for declined := false; !declined; {
+		select {
+		case ev := <-mom.Events():
+			if ev.Kind == clientcore.EventMessage && ev.Message != nil && ev.Message.Kind == proto.InnerFileOffer && ev.Message.Direction == clientcore.DirIn {
+				meta, _ := clientcore.DecodeFileMeta(ev.Message.Body)
+				if meta.Status != "offered" {
+					t.Fatalf("incoming offer status %q, want offered", meta.Status)
+				}
+				if err := mom.DeclineFile(context.Background(), ev.PeerID, meta.TransferID); err != nil {
+					t.Fatal(err)
+				}
+				declined = true
+			}
+		case <-deadline:
+			t.Fatal("no offer arrived")
+		}
+	}
+	select {
+	case err := <-sendErr:
+		if !errors.Is(err, clientcore.ErrFileDeclined) {
+			t.Fatalf("SendFile error = %v, want ErrFileDeclined", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("sender never heard the answer")
+	}
+	if ents, _ := os.ReadDir(momDownloads); len(ents) != 0 {
+		t.Fatalf("a declined file left %d file(s) in the downloads folder", len(ents))
+	}
+}
+
+// A receiver that drops mid-transfer and comes back gets the whole file, by itself.
+func TestFileResumesAfterReceiverReconnects(t *testing.T) {
+	addr, fp := startRelay(t, false)
+	dad := newClient(t, addr, fp)
+	if _, err := dad.Enroll(context.Background(), "Dad", relayPassphrase); err != nil {
+		t.Fatal(err)
+	}
+	mom := newClientWithDownloads(t, addr, fp, t.TempDir())
+	if _, err := mom.Enroll(context.Background(), "Mom", relayPassphrase); err != nil {
+		t.Fatal(err)
+	}
+	if err := dad.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := mom.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, dad, clientcore.StateReady, 5*time.Second)
+	waitState(t, mom, clientcore.StateReady, 5*time.Second)
+	waitFor(t, "Dad sees Mom", 5*time.Second, func() bool {
+		r, _ := dad.Roster()
+		for _, e := range r {
+			if e.DeviceID == mom.DeviceID() {
+				return true
+			}
+		}
+		return false
+	})
+	payload := make([]byte, 3_000_000) // six chunks
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "big.bin")
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(payload)
+	sendErr := make(chan error, 1)
+	go func() { _, err := dad.SendFile(context.Background(), mom.DeviceID(), src); sendErr <- err }()
+
+	var gotPath string
+	dropped := false
+	deadline := time.After(90 * time.Second)
+	for gotPath == "" {
+		select {
+		case ev := <-mom.Events():
+			if ev.Kind == clientcore.EventMessage && ev.Message != nil && ev.Message.Kind == proto.InnerFileOffer && ev.Message.Direction == clientcore.DirIn {
+				if meta, err := clientcore.DecodeFileMeta(ev.Message.Body); err == nil {
+					if err := mom.AcceptFile(context.Background(), ev.PeerID, meta.TransferID); err != nil {
+						t.Fatalf("AcceptFile: %v", err)
+					}
+				}
+			}
+			if ev.Kind == clientcore.EventFileProgress && ev.Progress != nil && !dropped && ev.Progress.Done > 0 && !ev.Progress.Complete {
+				dropped = true
+				go func() { mom.Stop(); time.Sleep(1500 * time.Millisecond); _ = mom.Start(context.Background()) }()
+			}
+			if ev.Kind == clientcore.EventFileProgress && ev.Progress != nil && ev.Progress.Complete && ev.Progress.Direction == clientcore.DirIn {
+				gotPath = ev.Progress.Path
+			}
+		case <-deadline:
+			t.Fatalf("timed out (dropped=%v)", dropped)
+		}
+	}
+	if !dropped {
+		t.Fatal("the connection was never dropped, so nothing was tested")
+	}
+	got, err := os.ReadFile(gotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := sha256.Sum256(got); h != want {
+		t.Fatalf("received file differs (%d bytes, want %d)", len(got), len(payload))
+	}
+	select {
+	case err := <-sendErr:
+		if err != nil {
+			t.Fatalf("SendFile: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("SendFile did not return")
+	}
 }

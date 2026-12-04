@@ -53,8 +53,20 @@ func (s *Server) dispatch(c *conn, env *proto.Envelope) {
 	case proto.TypeAdminRename:
 		s.handleAdminRename(c, env)
 
+	case proto.TypeAdminSetTyping:
+		s.handleAdminSetTyping(c, env)
+
+	case proto.TypeAdminAttempts:
+		s.handleAdminAttempts(c, env)
+
 	case proto.TypeAdminRevoke:
 		s.handleAdminRevoke(c, env)
+
+	case proto.TypeAdminShred:
+		s.handleAdminShred(c, env)
+
+	case proto.TypeShredDone:
+		s.handleShredDone(c, env)
 
 	case proto.TypeClientFacts:
 		s.handleClientFacts(c, env)

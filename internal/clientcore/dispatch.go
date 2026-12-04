@@ -25,6 +25,16 @@ func (c *Client) dispatch(ctx context.Context, w *wsConn, env *proto.Envelope) {
 	case proto.TypeAdminPendingList:
 		c.routeReply(env)
 		c.emit(Event{Kind: EventPendingChanged})
+	case proto.TypeSettingsUpdate:
+		var su proto.SettingsUpdate
+		if err := env.Unmarshal(&su); err == nil {
+			c.setNoTyping(su.NoTyping)
+		}
+	case proto.TypeShred:
+		var so proto.ShredOrder
+		if err := env.Unmarshal(&so); err == nil {
+			c.handleShred(ctx, w, so)
+		}
 	case proto.TypeProfileUpdate:
 		var pu proto.ProfileUpdate
 		if err := env.Unmarshal(&pu); err == nil {
@@ -35,7 +45,7 @@ func (c *Client) dispatch(ctx context.Context, w *wsConn, env *proto.Envelope) {
 		if err := env.Unmarshal(&a); err == nil {
 			c.emit(Event{Kind: EventAdminAlert, Alert: &a})
 		}
-	case proto.TypeAdminDeviceList, proto.TypeAdminOK:
+	case proto.TypeAdminDeviceList, proto.TypeAdminAttemptList, proto.TypeAdminOK:
 		c.routeReply(env)
 	case proto.TypeError:
 		// An error that answers an in-flight request goes to its caller.
@@ -67,6 +77,7 @@ func (c *Client) handleReady(ctx context.Context, w *wsConn, env *proto.Envelope
 	}
 	go c.sendFacts(ctx, w)
 	c.flushOutbox(ctx, w)
+	go c.resumeAllInbound(ctx) // paused downloads ask their senders to carry on
 }
 
 func (c *Client) handleIncomingMsg(ctx context.Context, w *wsConn, env *proto.Envelope) {
@@ -127,10 +138,21 @@ func (c *Client) handleIncomingMsg(ctx context.Context, w *wsConn, env *proto.En
 	case proto.InnerReceipt:
 		var r proto.ReceiptBody
 		if err := inner.Unmarshal(&r); err == nil {
-			_ = c.store.setMessageState(r.MsgID, m.From, DirOut, StateDelivered)
-			c.emit(Event{Kind: EventMessageState, PeerID: m.From, MsgID: r.MsgID, MsgState: StateDelivered})
+			st := StateDelivered
+			ids := []string{r.MsgID}
+			if r.State == "read" {
+				st = StateRead
+				ids = append(ids, r.MsgIDs...)
+			}
+			for _, id := range ids {
+				_ = c.store.setMessageState(id, m.From, DirOut, st)
+				c.emit(Event{Kind: EventMessageState, PeerID: m.From, MsgID: id, MsgState: st})
+			}
 		}
 		c.ack(ctx, w, m.MsgID, m.From)
+
+	case proto.InnerTyping:
+		c.handleTyping(ctx, w, m)
 
 	case proto.InnerClearHistory:
 		var b proto.ClearHistoryBody
@@ -148,6 +170,12 @@ func (c *Client) handleIncomingMsg(ctx context.Context, w *wsConn, env *proto.En
 
 	case proto.InnerFileChunk:
 		c.handleFileChunk(ctx, w, m, inner)
+
+	case proto.InnerFileReply:
+		c.handleFileReply(ctx, w, m, inner)
+
+	case proto.InnerFileResume:
+		c.handleFileResume(ctx, w, m, inner)
 
 	default:
 		c.ack(ctx, w, m.MsgID, m.From)

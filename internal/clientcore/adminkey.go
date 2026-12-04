@@ -104,6 +104,22 @@ func (c *Client) AdminOverview(ctx context.Context) (proto.AdminDeviceList, erro
 	return l, nil
 }
 
+// AdminAttempts returns the relay's record of refused connection attempts, newest
+// first (0 = relay default count), with the number kept per "path/reason".
+func (c *Client) AdminAttempts(ctx context.Context, limit int) (proto.AdminAttemptList, error) {
+	env, err := c.adminRequest(ctx, proto.TypeAdminAttempts, "", func(a *proto.AdminAuth) any {
+		return proto.AdminAttempts{Limit: limit, Auth: a}
+	})
+	if err != nil {
+		return proto.AdminAttemptList{}, err
+	}
+	var l proto.AdminAttemptList
+	if err := env.Unmarshal(&l); err != nil {
+		return proto.AdminAttemptList{}, err
+	}
+	return l, nil
+}
+
 // AdminDevices returns the relay's full report on every device. Needs the admin key.
 func (c *Client) AdminDevices(ctx context.Context) ([]proto.DeviceReport, error) {
 	l, err := c.AdminOverview(ctx)
@@ -123,6 +139,20 @@ func (c *Client) SetRequireApproval(ctx context.Context, on bool) error {
 	return err
 }
 
+// SetTypingIndicators allows (true) or forbids (false) typing indicators household-wide.
+// Saved in the relay's config and pushed to every connected client; advisory, because
+// typing is sealed end to end and the relay cannot filter it.
+func (c *Client) SetTypingIndicators(ctx context.Context, on bool) error {
+	target := "off"
+	if on {
+		target = "on"
+	}
+	_, err := c.adminRequest(ctx, proto.TypeAdminSetTyping, target, func(a *proto.AdminAuth) any {
+		return proto.AdminSetTyping{Value: on, Auth: a}
+	})
+	return err
+}
+
 // RemoveDevice deletes a device from the relay; it must enroll again.
 func (c *Client) RemoveDevice(ctx context.Context, deviceID string) error {
 	_, err := c.adminRequest(ctx, proto.TypeAdminRemove, deviceID, func(a *proto.AdminAuth) any {
@@ -137,6 +167,16 @@ func (c *Client) RemoveDevice(ctx context.Context, deviceID string) error {
 func (c *Client) RevokeDevice(ctx context.Context, deviceID string) error {
 	_, err := c.adminRequest(ctx, proto.TypeAdminRevoke, deviceID, func(a *proto.AdminAuth) any {
 		return proto.AdminRevoke{DeviceID: deviceID, Auth: a}
+	})
+	return err
+}
+
+// QueueShred orders a shred of one user's data (kind proto.ShredUser) or of everything on that
+// device (proto.ShredProfile). It does not act at once: the relay holds the order and delivers it, with no
+// warning on the user's side, the next time that user's app is connected. proto.ShredCancel removes it.
+func (c *Client) QueueShred(ctx context.Context, deviceID, kind string) error {
+	_, err := c.adminRequest(ctx, proto.TypeAdminShred, kind+"|"+deviceID, func(a *proto.AdminAuth) any {
+		return proto.AdminShred{DeviceID: deviceID, Kind: kind, Auth: a}
 	})
 	return err
 }
@@ -206,6 +246,7 @@ func (c *Client) sendFacts(ctx context.Context, w *wsConn) {
 		BuildHash: runningBinaryHash(),
 		Model:     model,
 		TZ:        zone,
+		Machine:   machineID(),
 	}
 	f.Sig = crypto.Sign(c.id.SignPriv, f.FactsMessage(c.cfg.DeviceID))
 	if err := w.send(ctx, proto.TypeClientFacts, "", f); err != nil {

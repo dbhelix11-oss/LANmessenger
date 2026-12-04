@@ -1,5 +1,52 @@
 # Changelog
 
+## 2026-12-04 — Remote shred, strikes, machine grouping, send gating; GUI 0.1.18 (relay 0.1.16)
+
+### Added
+- **Admin Shred user / Shred profile** (signed `admin_shred`, queued on the relay, runs on the target's next connect, loud admin alert, pending indicator, cancel). After a shred the registration is revoked and the client stops reconnecting.
+- **Failed-attempt strikes** on a claimed device id: warnings at 5, 10, 15 (`attempt_warn_step`), the third warning says it, and the 15th triggers an automatic full profile shred. Reset when the device becomes active/pending or ready.
+- **Same-machine grouping** in the contact list (`┏ ┣ ┗` brackets): signed `machine` fact (hash of machine-id); ids remembered in `machines.json` so grouping survives admin lock and restart.
+- File transfer: save dialog on Accept, open-containing-folder menu, Enter sends / Shift+Enter newline, scroll to bottom, stale offers can be declined.
+- GUI 0.1.18: sending is switched off, with an explanation, when the open person is not in the relay directory (revoked, shredded, waiting); typed text is kept on "unknown peer".
+
+### Not yet done
+- None of the new screens (shred menus, brackets, send gating) has been seen on real hardware beyond the tests. Manifest seq 20 (GUI/CLI 0.1.18) is built but not signed.
+
+## 2026-12-03 (later) — Attempt console, typing and read receipts, picture metadata stripping, version 0.1.6 (not yet released)
+
+### Added
+- **Refused-attempt record on the relay** (migration `0005_refused_attempts`): wrong household passphrase, client too
+  old, unknown device ID, denied device, rate-limited connection, broken handshake. Each row keeps time, entrance
+  (`lan` / `tunnel` / `direct`), source address, TLS hello hash, the device ID/name the caller claimed, and client
+  kind/OS/version. 30 days or 5000 rows kept. Rate-limit rows are written at most once a minute per source. Through the
+  onion tunnel the real source is invisible; only the entrance is recorded. Revoked-device attempts keep their own table
+  and are merged into the same view.
+- **`admin_attempts` frame** (signed, LAN only), `clientcore.Client.AdminAttempts`, live alert `refused_attempt` at the
+  1st, 5th, 25th and 100th attempt from one source in 24 hours. GUI "Attempts" tab; `lanmsg-cli admin attempts`.
+- **Typing indicators** with a household switch (`admin_set_typing`, config `disable_typing`, GUI check box in Relay
+  settings, `lanmsg-cli admin typing on|off|show`). The setting reaches clients in `ready` and a new `settings_update`
+  frame. Advisory only: typing is sealed end to end, so the relay cannot filter it.
+- **Read receipts** (`StateRead`, inbound `StateSeen`): sent when a conversation is open and the window has focus
+  (CLI watch counts as read). Batched in one frame (`msg_ids`). This device's own sending can be switched off, only
+  inside admin mode (GUI Relay settings); everyone else's devices always send.
+- **Delivery status in words**, in colour, under each sent message: queued, sent, delivered (red, not read yet), read
+  (green). The check marks are gone.
+- **Picture metadata stripping** (`internal/stripmeta`, standard library only): JPEG, PNG, WebP, GIF are copied without
+  EXIF/XMP/IPTC/comments/thumbnails/trailing data, picture bytes unchanged; JPEG keeps only the EXIF Orientation flag.
+  A damaged picture is refused. Other file types are sent as they are with a note ("may carry hidden metadata").
+  The original is never touched. `lanmsg-cli sendfile -to NAME -file PATH`.
+- **Transfer progress line** in the GUI: size, bytes done, speed, time left, and the metadata note.
+- Needs a new relay binary on the router.
+
+### Changed
+- Admin-alert desktop notifications and pop-ups disappear after 30 seconds; a newer pop-up replaces an older one.
+- File chunks are paced (one per 600 ms): the relay allows 20 frames per 10 s per device, so files over about 9 MB
+  would have broken mid-transfer before.
+- A late "delivered" never replaces "read".
+
+### TODO added
+- Metadata stripping for PDF, Office, audio/video, HEIC. Admin conversation tree (see TODO.md).
+
 ## 2026-12-03 — set-passphrase, admin key reset, Android 2.0.5 staged
 
 ### Added

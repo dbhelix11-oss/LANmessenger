@@ -99,7 +99,10 @@ func (g *guiApp) refreshRoster() {
 		g.setStatusLine(err.Error())
 		return
 	}
-	g.roster.setEntries(g.withRevoked(entries))
+	g.roster.setEntries(g.groupByMachine(g.withRevoked(entries)))
+	if g.convo != nil && g.convo.peerID != "" {
+		g.convo.updateAvailability()
+	}
 }
 
 func (g *guiApp) peerName(id string) string {
@@ -149,26 +152,37 @@ func (g *guiApp) selectPeer(e clientcore.RosterEntry) {
 
 // showPeerMenu pops up the right-click menu for one person in the roster.
 func (g *guiApp) showPeerMenu(e clientcore.RosterEntry, pos fyne.Position) {
+	if e.State == proto.StatePending {
+		g.showPendingMenu(e, pos)
+		return
+	}
 	var items []*fyne.MenuItem
 	if e.State != proto.StateRevoked { // a revoked registration is only an admin record
 		items = append(items,
 			fyne.NewMenuItem("Verify fingerprint…", func() { g.showVerifyDialog(e.DeviceID) }),
 			fyne.NewMenuItemSeparator(),
 			fyne.NewMenuItem("Delete history (for me only)…", func() { g.confirmClearHistory(e, false) }),
-			fyne.NewMenuItem("Delete history (for me and "+e.DisplayName+")…", func() { g.confirmClearHistory(e, true) }))
+			fyne.NewMenuItem("Delete history (for me and "+g.labelFor(e)+")…", func() { g.confirmClearHistory(e, true) }))
 	}
 	if g.adminAvailable() {
 		if len(items) > 0 {
 			items = append(items, fyne.NewMenuItemSeparator())
 		}
-		items = append(items, fyne.NewMenuItem("Properties… (admin)", func() { g.showPropertiesFor(e.DeviceID, e.DisplayName) }),
-			fyne.NewMenuItem("Rename… (admin)", func() { g.promptRename(e.DeviceID, e.DisplayName, nil) }))
+		items = append(items, fyne.NewMenuItem("Properties… (admin)", func() { g.showPropertiesFor(e.DeviceID, g.labelFor(e)) }),
+			fyne.NewMenuItem("Rename… (admin)", func() { g.promptRename(e.DeviceID, g.labelFor(e), nil) }))
 		if e.State == proto.StateRevoked {
-			items = append(items, fyne.NewMenuItem("Re-authorize… (admin)", func() { g.confirmReauth(e.DeviceID, e.DisplayName, nil) }))
+			items = append(items, fyne.NewMenuItem("Re-authorize… (admin)", func() { g.confirmReauth(e.DeviceID, g.labelFor(e), nil) }))
 		} else {
-			items = append(items, fyne.NewMenuItem("Revoke registration… (admin)", func() { g.confirmRevoke(e.DeviceID, e.DisplayName, nil) }))
+			items = append(items, fyne.NewMenuItem("Revoke registration… (admin)", func() { g.confirmRevoke(e.DeviceID, g.labelFor(e), nil) }))
+			if kind, _ := g.shredPending(e.DeviceID); kind != "" {
+				items = append(items, fyne.NewMenuItem("Cancel pending shred… (admin)", func() { g.confirmCancelShred(e) }))
+			} else {
+				items = append(items,
+					fyne.NewMenuItem("Shred user… (admin)", func() { g.confirmShred(e, proto.ShredUser) }),
+					fyne.NewMenuItem("Shred profile… (admin)", func() { g.confirmShred(e, proto.ShredProfile) }))
+			}
 		}
-		items = append(items, fyne.NewMenuItem("Delete from household… (admin)", func() { g.confirmDelete(e.DeviceID, e.DisplayName, nil) }))
+		items = append(items, fyne.NewMenuItem("Delete from household… (admin)", func() { g.confirmDelete(e.DeviceID, g.labelFor(e), nil) }))
 	}
 	if len(items) == 0 {
 		return
@@ -177,9 +191,45 @@ func (g *guiApp) showPeerMenu(e clientcore.RosterEntry, pos fyne.Position) {
 	widget.ShowPopUpMenuAtPosition(menu, g.win.Canvas(), pos)
 }
 
+// showPendingMenu is the right-click menu for someone still waiting for approval. Until admin mode is
+// open it offers only "Admin mode…" (which asks for the admin password); once open it offers
+// Authorize, Info and Ban. Ban is a placeholder until banning is designed (see TODO.md).
+func (g *guiApp) showPendingMenu(e clientcore.RosterEntry, pos fyne.Position) {
+	if !g.adminAvailable() {
+		return // not an admin device: nothing to offer
+	}
+	show := func(items ...*fyne.MenuItem) {
+		widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), g.win.Canvas(), pos)
+	}
+	full := func() {
+		show(
+			fyne.NewMenuItem("Authorize…", func() {
+				dialog.ShowConfirm("Authorize",
+					fmt.Sprintf("Let %s (fingerprint %s) join the household?\n\nCheck the fingerprint with them first if you can.", e.DisplayName, e.Fingerprint),
+					func(ok bool) {
+						if ok {
+							g.withAdmin(func() { g.adminDecide(proto.DirectoryEntry{DeviceID: e.DeviceID, DisplayName: e.DisplayName}, true) })
+						}
+					}, g.win)
+			}),
+			fyne.NewMenuItem("Info…", func() { g.showPropertiesFor(e.DeviceID, g.labelFor(e)) }),
+			fyne.NewMenuItem("Ban…", func() {
+				dialog.ShowInformation("Ban", "Banning is not built yet. It needs its own design: an IP address means nothing through Tor, so it will have to rest on other signals.", g.win)
+			}),
+		)
+	}
+	if g.client.HasAdminKey() {
+		g.touchAdmin()
+		full()
+		return
+	}
+	show(fyne.NewMenuItem("Admin mode…", func() { g.withAdmin(full) }))
+}
+
 // confirmClearHistory asks before deleting a conversation, then does it.
 func (g *guiApp) confirmClearHistory(e clientcore.RosterEntry, both bool) {
-	msg := fmt.Sprintf("Delete your copy of the conversation with %s?\n\n%s's copy is not touched.", e.DisplayName, e.DisplayName)
+	nm := g.labelFor(e)
+	msg := fmt.Sprintf("Delete your copy of the conversation with %s?\n\n%s's copy is not touched.", nm, nm)
 	title := "Delete history for me"
 	if both {
 		title = "Delete history for both"
